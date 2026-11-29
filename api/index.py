@@ -3,7 +3,6 @@ import re
 import hmac
 import ssl
 import smtplib
-import random
 import logging
 import unicodedata
 from pathlib import Path
@@ -123,20 +122,6 @@ def recipient_address(item):
     return ""
 
 
-_SPINTAX_PATTERN = re.compile(r"\{([^{}]+)\}")
-
-
-def expand_spintax(value):
-    value = str(value or "")
-    for _ in range(100):
-        match = _SPINTAX_PATTERN.search(value)
-        if not match:
-            break
-        choices = match.group(1).split("|")
-        value = value[:match.start()] + random.choice(choices) + value[match.end():]
-    return value
-
-
 def html_to_plain_text(html_content):
     text = re.sub(r"(?i)<br\s*/?>", "\n", html_content)
     text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
@@ -152,15 +137,13 @@ def build_email(sender_email, sender_name, recipient, subject, body, html_mode=F
 
     personalized_body = (
         body.replace("{{name}}", display_name)
-            .replace("{{username}}", local_part)
-            .replace("{{email}}", recipient)
+        .replace("{{username}}", local_part)
+        .replace("{{email}}", recipient)
     )
-    personalized_body = expand_spintax(personalized_body)
-    personalized_subject = expand_spintax(subject)
 
     message = EmailMessage()
     safe_sender_name = re.sub(r"[\r\n]+", " ", sender_name).strip()[:100]
-    safe_subject = re.sub(r"[\r\n]+", " ", personalized_subject).strip()
+    safe_subject = re.sub(r"[\r\n]+", " ", subject).strip()
 
     message["Subject"] = safe_subject
     message["From"] = (
@@ -370,49 +353,3 @@ def send_batch():
                         })
                     else:
                         group_results.append({
-                            "status": "sent",
-                            "email": recipient,
-                            "detail": "Accepted by Gmail SMTP"
-                        })
-
-                except smtplib.SMTPAuthenticationError:
-                    group_results.append({
-                        "status": "failed",
-                        "email": recipient,
-                        "detail": "Gmail authentication failed. Check your Google App Password."
-                    })
-                    close_smtp(smtp)
-                    smtp = None
-                    break
-
-                except smtplib.SMTPRecipientsRefused:
-                    group_results.append({
-                        "status": "failed",
-                        "email": recipient,
-                        "detail": "Gmail refused this recipient address."
-                    })
-
-                except (smtplib.SMTPServerDisconnected, ConnectionError,
-                        TimeoutError, OSError):
-                    group_results.append({
-                        "status": "failed",
-                        "email": recipient,
-                        "detail": "Connection interrupted during sending."
-                    })
-                    close_smtp(smtp)
-                    smtp = None
-                    break
-
-                except smtplib.SMTPException as exc:
-                    group_results.append({
-                        "status": "failed",
-                        "email": recipient,
-                        "detail": clean_text(str(exc), 180) or "SMTP error."
-                    })
-
-                except Exception as exc:
-                    group_results.append({
-                        "status": "failed",
-                        "email": recipient,
-                        "detail": clean_text(str(exc), 180) or "Unexpected error."
-                    })
