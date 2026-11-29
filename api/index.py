@@ -13,18 +13,13 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 
 from flask import (
-    Flask,
-    jsonify,
-    redirect,
-    render_template,
-    request,
-    session,
-    url_for
+    Flask, jsonify, redirect, render_template,
+    request, session, url_for
 )
 
 
 # ==================================================
-# APPLICATION CONFIGURATION
+# APP CONFIGURATION
 # ==================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +52,7 @@ logger = logging.getLogger("mail_sender")
 
 
 # ==================================================
-# EMAIL CONFIGURATION
+# EMAIL SETTINGS
 # ==================================================
 
 SMTP_HOST = "smtp.gmail.com"
@@ -75,18 +70,18 @@ MAX_BODY_LENGTH = 500000
 
 def json_error(message, status=400, **extra):
 
-    payload = {
+    response = {
         "success": False,
         "error": message
     }
 
-    payload.update(extra)
+    response.update(extra)
 
-    return jsonify(payload), status
+    return jsonify(response), status
 
 
 # ==================================================
-# TEXT CLEANING
+# CLEANING HELPERS
 # ==================================================
 
 def clean_text(value, limit=None):
@@ -208,7 +203,7 @@ def get_approved_recipients():
 
 
 # ==================================================
-# HTML TO TEXT
+# HTML TO PLAIN TEXT
 # ==================================================
 
 def html_to_plain_text(content):
@@ -327,17 +322,17 @@ def build_email(
     )
 
     message["Message-ID"] = make_msgid(
-        domain=sender_email.split("@")[-1]
+        domain=sender_email.split("@", 1)[1]
     )
 
     if html_mode:
 
-        plain_body = html_to_plain_text(
+        plain_text = html_to_plain_text(
             personalized_body
         )
 
         message.set_content(
-            plain_body or "Please view this message in an HTML-compatible email client.",
+            plain_text or "Please view this email in an HTML-compatible email client.",
             charset="utf-8"
         )
 
@@ -481,7 +476,7 @@ def logout():
 
 
 # ==================================================
-# EMAIL SENDING
+# BATCH EMAIL SENDER
 # ==================================================
 
 @app.post("/send-batch")
@@ -496,7 +491,7 @@ def send_batch():
             401
         )
 
-    # Request validation
+    # Read request
 
     data = request.get_json(silent=True)
 
@@ -549,7 +544,7 @@ def send_batch():
 
     raw_recipients = data.get("recipients", [])
 
-    # Validate sender
+    # Sender validation
 
     if (
         not sender_email.endswith("@gmail.com")
@@ -596,7 +591,7 @@ def send_batch():
             "Recipients must be provided as a list."
         )
 
-    # Approved recipient verification
+    # Approved recipient validation
 
     approved = get_approved_recipients()
 
@@ -607,7 +602,7 @@ def send_batch():
             400
         )
 
-    # Deduplicate
+    # Remove duplicates
 
     recipients = []
     seen = set()
@@ -638,7 +633,7 @@ def send_batch():
             f"Maximum {MAX_RECIPIENTS} recipients allowed per batch."
         )
 
-    # Validate every address
+    # Validate recipient addresses
 
     invalid = [
         address
@@ -653,7 +648,7 @@ def send_batch():
             + ", ".join(invalid[:5])
         )
 
-    # Verify explicit opt-in list
+    # Check explicit opt-in
 
     unapproved = [
         address
@@ -669,7 +664,9 @@ def send_batch():
             unapproved=unapproved[:10]
         )
 
-    # Start SMTP connection
+    # Single Gmail connection
+    # Sequential sending
+    # No automatic retries to prevent duplicates
 
     smtp = None
     results = []
@@ -680,8 +677,6 @@ def send_batch():
             sender_email,
             app_password
         )
-
-        # Send one message per recipient
 
         for index, recipient in enumerate(recipients):
 
@@ -705,32 +700,32 @@ def send_batch():
                 if refused:
 
                     results.append({
-                        "email": recipient,
                         "status": "failed",
-                        "detail": "Gmail refused the recipient."
+                        "email": recipient,
+                        "detail": "Gmail refused this recipient."
                     })
 
                 else:
 
                     results.append({
-                        "email": recipient,
                         "status": "sent",
+                        "email": recipient,
                         "detail": "Accepted by Gmail SMTP."
                     })
 
             except smtplib.SMTPAuthenticationError:
 
                 results.append({
-                    "email": recipient,
                     "status": "failed",
-                    "detail": "Gmail authentication failed."
+                    "email": recipient,
+                    "detail": "Gmail authentication failed. Check your App Password."
                 })
 
                 for remaining in recipients[index + 1:]:
 
                     results.append({
-                        "email": remaining,
                         "status": "failed",
+                        "email": remaining,
                         "detail": "Sending stopped after authentication failure."
                     })
 
@@ -739,43 +734,59 @@ def send_batch():
             except smtplib.SMTPRecipientsRefused:
 
                 results.append({
-                    "email": recipient,
                     "status": "failed",
-                    "detail": "Recipient refused by Gmail."
+                    "email": recipient,
+                    "detail": "Gmail refused this recipient."
                 })
 
-            except smtplib.SMTPServerDisconnected:
+            except smtplib.SMTPDataError as exc:
+
+                code = getattr(exc, "smtp_code", 0)
 
                 results.append({
-                    "email": recipient,
                     "status": "failed",
-                    "detail": "SMTP disconnected. Delivery status may be uncertain."
+                    "email": recipient,
+                    "detail": (
+                        "Gmail rejected the email. "
+                        + clean_text(str(exc), 150)
+                    )
+                })
+
+                if code >= 400:
+
+                    for remaining in recipients[index + 1:]:
+
+                        results.append({
+                            "status": "failed",
+                            "email": remaining,
+                            "detail": "Not attempted after Gmail rejected a message."
+                        })
+
+                    break
+
+            except (
+                smtplib.SMTPServerDisconnected,
+                ConnectionError,
+                TimeoutError,
+                OSError
+            ) as exc:
+
+                results.append({
+                    "status": "failed",
+                    "email": recipient,
+                    "detail": (
+                        "Connection interrupted. "
+                        "Delivery status may be uncertain. "
+                        + clean_text(str(exc), 100)
+                    )
                 })
 
                 for remaining in recipients[index + 1:]:
 
                     results.append({
-                        "email": remaining,
                         "status": "failed",
-                        "detail": "Not attempted due to SMTP disconnection."
-                    })
-
-                break
-
-            except (TimeoutError, ConnectionError, OSError) as exc:
-
-                results.append({
-                    "email": recipient,
-                    "status": "failed",
-                    "detail": clean_text(str(exc), 150)
-                })
-
-                for remaining in recipients[index + 1:]:
-
-                    results.append({
                         "email": remaining,
-                        "status": "failed",
-                        "detail": "Not attempted due to connection failure."
+                        "detail": "Not attempted because SMTP connection failed."
                     })
 
                 break
@@ -783,8 +794,8 @@ def send_batch():
             except smtplib.SMTPException as exc:
 
                 results.append({
-                    "email": recipient,
                     "status": "failed",
+                    "email": recipient,
                     "detail": clean_text(str(exc), 150)
                     or "SMTP error."
                 })
@@ -792,18 +803,20 @@ def send_batch():
             except Exception:
 
                 logger.exception(
-                    "Unexpected recipient sending error"
+                    "Unexpected email processing error"
                 )
 
                 results.append({
-                    "email": recipient,
                     "status": "failed",
+                    "email": recipient,
                     "detail": "Unexpected processing error."
                 })
 
     except smtplib.SMTPAuthenticationError:
 
-        logger.exception("Gmail authentication failure")
+        logger.exception(
+            "Gmail SMTP authentication failed"
+        )
 
         return json_error(
             "Gmail authentication failed. Check your Google App Password.",
@@ -812,7 +825,9 @@ def send_batch():
 
     except (TimeoutError, ConnectionError, OSError) as exc:
 
-        logger.exception("SMTP connection failed")
+        logger.exception(
+            "Gmail SMTP connection failed"
+        )
 
         return json_error(
             "Unable to connect to Gmail SMTP.",
@@ -822,7 +837,9 @@ def send_batch():
 
     except smtplib.SMTPException as exc:
 
-        logger.exception("SMTP error")
+        logger.exception(
+            "Gmail SMTP error"
+        )
 
         return json_error(
             "Gmail SMTP error.",
@@ -832,7 +849,9 @@ def send_batch():
 
     except Exception:
 
-        logger.exception("Unexpected batch error")
+        logger.exception(
+            "Unexpected batch processing error"
+        )
 
         return json_error(
             "Unexpected server error.",
@@ -843,16 +862,28 @@ def send_batch():
 
         close_smtp(smtp)
 
-    # Final report
+    # Preserve recipient order
+
+    order = {
+        email.casefold(): index
+        for index, email in enumerate(recipients)
+    }
+
+    results.sort(
+        key=lambda item: order.get(
+            item.get("email", "").casefold(),
+            len(recipients)
+        )
+    )
 
     sent_count = sum(
-        item["status"] == "sent"
-        for item in results
+        1 for item in results
+        if item["status"] == "sent"
     )
 
     failed_count = sum(
-        item["status"] == "failed"
-        for item in results
+        1 for item in results
+        if item["status"] == "failed"
     )
 
     return jsonify({
@@ -893,7 +924,7 @@ def not_found(error):
 def internal_error(error):
 
     logger.exception(
-        "Unhandled internal server error"
+        "Unhandled server error"
     )
 
     return json_error(
