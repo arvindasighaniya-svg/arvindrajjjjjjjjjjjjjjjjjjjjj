@@ -1,4 +1,3 @@
-
 import os
 import re
 import hmac
@@ -307,12 +306,30 @@ def create_smtp_connection(sender_email, app_password):
         timeout=30
     )
 
-    smtp.login(
-        sender_email,
-        app_password
-    )
+    try:
+        smtp.login(
+            sender_email,
+            app_password
+        )
+        return smtp
+    except Exception:
+        try:
+            smtp.close()
+        except Exception:
+            pass
+        raise
 
-    return smtp
+
+def close_smtp(smtp):
+
+    if smtp is not None:
+        try:
+            smtp.quit()
+        except Exception:
+            try:
+                smtp.close()
+            except Exception:
+                pass
 
 
 # --------------------------------------------------
@@ -338,7 +355,14 @@ def send_single_email(
         html_mode=html_mode
     )
 
-    smtp.send_message(message)
+    refused = smtp.send_message(message)
+
+    if refused:
+        return {
+            "status": "failed",
+            "email": recipient,
+            "detail": "Gmail refused this recipient address."
+        }
 
     return {
         "status": "accepted",
@@ -576,11 +600,6 @@ def send_batch():
         smtp = None
 
         try:
-            smtp = create_smtp_connection(
-                sender_email,
-                app_password
-            )
-
             for recipient in group:
                 attempts = 0
                 sent = False
@@ -606,19 +625,19 @@ def send_batch():
                             recipient=recipient
                         )
 
-                        group_results.append(result)
-                        sent = True
+                        if result["status"] == "accepted":
+                            group_results.append(result)
+                            sent = True
+                        else:
+                            last_error = result["detail"]
+                            break
 
                     except smtplib.SMTPAuthenticationError:
                         last_error = (
                             "Gmail authentication failed. "
                             "Check your Google App Password."
                         )
-                        if smtp:
-                            try:
-                                smtp.quit()
-                            except Exception:
-                                pass
+                        close_smtp(smtp)
                         smtp = None
                         break
 
@@ -630,16 +649,11 @@ def send_batch():
                         code = getattr(exc, "smtp_code", 0)
                         last_error = str(exc)[:200]
 
-                        # Retry temporary 4xx responses only.
+                        close_smtp(smtp)
+                        smtp = None
+
                         if not (400 <= code < 500):
                             break
-
-                        if smtp:
-                            try:
-                                smtp.quit()
-                            except Exception:
-                                pass
-                        smtp = None
 
                         if attempts < MAX_RETRIES:
                             time.sleep(2)
@@ -652,11 +666,7 @@ def send_batch():
                     ) as exc:
                         last_error = str(exc)[:200]
 
-                        if smtp:
-                            try:
-                                smtp.close()
-                            except Exception:
-                                pass
+                        close_smtp(smtp)
                         smtp = None
 
                         if attempts < MAX_RETRIES:
@@ -664,6 +674,8 @@ def send_batch():
 
                     except Exception as exc:
                         last_error = str(exc)[:200]
+                        close_smtp(smtp)
+                        smtp = None
                         break
 
                 if not sent:
@@ -673,29 +685,8 @@ def send_batch():
                         "detail": last_error
                     })
 
-        except smtplib.SMTPAuthenticationError:
-            group_results.extend({
-                "status": "failed",
-                "email": recipient,
-                "detail": (
-                    "Gmail authentication failed. "
-                    "Check your Google App Password."
-                )
-            } for recipient in group)
-
-        except Exception as exc:
-            group_results.extend({
-                "status": "failed",
-                "email": recipient,
-                "detail": f"SMTP connection failed: {str(exc)[:180]}"
-            } for recipient in group)
-
         finally:
-            if smtp:
-                try:
-                    smtp.quit()
-                except Exception:
-                    pass
+            close_smtp(smtp)
 
         return group_results
 
