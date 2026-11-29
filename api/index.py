@@ -64,7 +64,7 @@ MAX_RETRIES = 2
 # --------------------------------------------------
 
 def json_error(message, status=400):
-    return jsonify({"error": message}), status
+    return jsonify({"success": False, "error": message}), status
 
 
 # --------------------------------------------------
@@ -376,3 +376,327 @@ def login():
             "login.html",
             error="Incorrect workspace password."
         ), 401
+
+    session.clear()
+    session["logged_in"] = True
+    session.permanent = True
+
+    return redirect(url_for("home"))
+
+
+# --------------------------------------------------
+# LOGOUT
+# --------------------------------------------------
+
+@app.route("/logout", methods=["GET", "POST"])
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+# --------------------------------------------------
+# BATCH EMAIL SENDER
+# --------------------------------------------------
+
+@app.post("/send-batch")
+@app.post("/api/send-batch")
+def send_batch():
+    if not session.get("logged_in"):
+        return json_error(
+            "Your session has expired. Please refresh and sign in again.",
+            401
+        )
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return json_error(
+            "A valid JSON request body is required."
+        )
+
+    sender_email = clean_email(
+        str(
+            data.get("senderEmail")
+            or data.get("gmail")
+            or ""
+        ).lower()
+    )
+
+    app_password = str(
+        data.get("appPassword")
+        or data.get("app_password")
+        or ""
+    ).strip().replace(" ", "")
+
+    sender_name = str(
+        data.get("senderName")
+        or data.get("sender_name")
+        or ""
+    ).strip()[:100]
+
+    subject = str(data.get("subject") or "").strip()
+    body = str(data.get("body") or "")
+
+    html_mode = (
+        data.get("htmlMode", data.get("is_html", False))
+        is True
+    )
+
+    consent = (
+        data.get("consentConfirmed", data.get("consent_confirmed", False))
+        is True
+    )
+
+    raw_recipients = data.get("recipients", [])
+
+    if (
+        not sender_email.endswith("@gmail.com")
+        or not valid_email(sender_email)
+    ):
+        return json_error(
+            "Please enter a valid Gmail sender address."
+        )
+
+    if not app_password:
+        return json_error(
+            "Google App Password is required."
+        )
+
+    if not subject or len(subject) > 998:
+        return json_error(
+            "Please enter a valid email subject."
+        )
+
+    if not body.strip():
+        return json_error(
+            "Email message body is required."
+        )
+
+    if not consent:
+        return json_error(
+            "Please confirm that all recipients have consented to receive your email."
+        )
+
+    if not isinstance(raw_recipients, list):
+        return json_error(
+            "Recipients must be provided as a list."
+        )
+
+    recipients = []
+    seen = set()
+
+    for item in raw_recipients:
+        address = recipient_address(item)
+
+        if not address:
+            continue
+
+        key = address.lower()
+
+        if key not in seen:
+            seen.add(key)
+            recipients.append(address)
+
+    if not recipients:
+        return json_error(
+            "Please provide at least one valid recipient."
+        )
+
+    if len(recipients) > MAX_RECIPIENTS:
+        return json_error(
+            f"Maximum {MAX_RECIPIENTS} recipients allowed per batch."
+        )
+
+    invalid = [
+        address
+        for address in recipients
+        if not valid_email(address)
+    ]
+
+    if invalid:
+        return json_error(
+            "Invalid email addresses: "
+            + ", ".join(invalid[:5])
+        )
+
+    results = []
+
+    def send_recipient_group(group):
+        group_results = []
+        smtp = None
+
+        try:
+            for recipient in group:
+                attempts = 0
+                sent = False
+                last_error = "Unknown SMTP error"
+
+                while attempts < MAX_RETRIES and not sent:
+                    attempts += 1
+
+                    try:
+                        if smtp is None:
+                            smtp = create_smtp_connection(
+                                sender_email,
+                                app_password
+                            )
+
+                        result = send_single_email(
+                            smtp=smtp,
+                            sender_email=sender_email,
+                            sender_name=sender_name,
+                            subject=subject,
+                            body=body,
+                            html_mode=html_mode,
+                            recipient=recipient
+                        )
+
+                        if result["status"] == "accepted":
+                            group_results.append(result)
+                            sent = True
+                        else:
+                            last_error = result["detail"]
+                            break
+
+                    except smtplib.SMTPAuthenticationError:
+                        last_error = (
+                            "Gmail authentication failed. "
+                            "Check your Google App Password."
+                        )
+                        close_smtp(smtp)
+                        smtp = None
+                        break
+
+                    except smtplib.SMTPRecipientsRefused as exc:
+                        last_error = f"Gmail refused recipient: {str(exc)[:180]}"
+                        break
+
+                    except smtplib.SMTPDataError as exc:
+                        code = getattr(exc, "smtp_code", 0)
+                        last_error = f"SMTP {code}: {str(exc)[:180]}"
+
+                        close_smtp(smtp)
+                        smtp = None
+
+                        if not (400 <= code < 500):
+                            break
+
+                        if attempts < MAX_RETRIES:
+                            time.sleep(2)
+
+                    except (
+                        smtplib.SMTPServerDisconnected,
+                        ConnectionError,
+                        TimeoutError,
+                        OSError
+                    ) as exc:
+                        last_error = f"Connection error: {str(exc)[:180]}"
+
+                        close_smtp(smtp)
+                        smtp = None
+
+                        if attempts < MAX_RETRIES:
+                            time.sleep(2)
+
+                    except Exception as exc:
+                        last_error = f"Send error: {str(exc)[:180]}"
+                        close_smtp(smtp)
+                        smtp = None
+                        break
+
+                if not sent:
+                    group_results.append({
+                        "status": "failed",
+                        "email": recipient,
+                        "detail": last_error
+                    })
+
+        finally:
+            close_smtp(smtp)
+
+        return group_results
+
+    worker_count = min(MAX_WORKERS, len(recipients))
+    recipient_groups = [
+        recipients[index::worker_count]
+        for index in range(worker_count)
+    ]
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(send_recipient_group, group)
+                for group in recipient_groups
+            ]
+
+            for future in as_completed(futures):
+                try:
+                    results.extend(future.result())
+                except Exception as exc:
+                    results.append({
+                        "status": "failed",
+                        "email": "",
+                        "detail": f"Worker execution failed: {str(exc)[:200]}"
+                    })
+
+    except Exception as exc:
+        return jsonify({
+            "success": False,
+            "error": "Batch processing failed.",
+            "detail": str(exc)[:200],
+            "results": results
+        }), 502
+
+    result_order = {email: index for index, email in enumerate(recipients)}
+    results.sort(key=lambda item: result_order.get(item.get("email"), len(recipients)))
+
+    accepted = sum(
+        1 for item in results
+        if item["status"] == "accepted"
+    )
+
+    failed = sum(
+        1 for item in results
+        if item["status"] == "failed"
+    )
+
+    return jsonify({
+        "success": failed == 0,
+        "total": len(recipients),
+        "accepted": accepted,
+        "failed": failed,
+        "results": results
+    }), 200
+
+
+# --------------------------------------------------
+# ERROR HANDLERS
+# --------------------------------------------------
+
+@app.errorhandler(404)
+def not_found(error):
+    if request.path.startswith("/send") or request.path.startswith("/api"):
+        return json_error("Requested endpoint not found.", 404)
+    return render_template("login.html"), 404
+
+
+@app.errorhandler(405)
+def method_not_allowed(error):
+    return json_error("HTTP method not allowed.", 405)
+
+
+@app.errorhandler(413)
+def request_too_large(error):
+    return json_error("Request is too large.", 413)
+
+
+@app.errorhandler(500)
+def internal_error(error):
+    return json_error("An internal server error occurred.", 500)
+
+
+# --------------------------------------------------
+# VERCEL ENTRY POINT
+# --------------------------------------------------
+
+application = app
