@@ -263,7 +263,11 @@ def build_email(
             charset="utf-8"
         )
     else:
-        clean_plain_body = html_to_plain_text(personalized_body) if "<" in personalized_body and ">" in personalized_body else personalized_body
+        clean_plain_body = (
+            html_to_plain_text(personalized_body)
+            if "<" in personalized_body and ">" in personalized_body
+            else personalized_body
+        )
         message.set_content(
             clean_plain_body,
             charset="utf-8"
@@ -614,92 +618,4 @@ def send_batch():
             group_results.extend({
                 "status": "failed",
                 "email": recipient,
-                "detail": f"SMTP connection failed: {str(exc)[:180]}"
-            } for recipient in group)
-
-        finally:
-            if smtp:
-                try:
-                    smtp.quit()
-                except Exception:
-                    pass
-
-        return group_results
-
-    worker_count = min(MAX_WORKERS, len(recipients))
-    recipient_groups = [
-        recipients[index::worker_count]
-        for index in range(worker_count)
-    ]
-
-    try:
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = [
-                executor.submit(send_recipient_group, group)
-                for group in recipient_groups
-            ]
-
-            for future in as_completed(futures):
-                try:
-                    results.extend(future.result())
-                except Exception as exc:
-                    results.append({
-                        "status": "failed",
-                        "email": "",
-                        "detail": f"Worker execution failed: {str(exc)[:200]}"
-                    })
-
-    except Exception as exc:
-        return jsonify({
-            "error": "Batch processing failed.",
-            "detail": str(exc)[:200],
-            "results": results
-        }), 502
-
-    result_order = {email: index for index, email in enumerate(recipients)}
-    results.sort(key=lambda item: result_order.get(item.get("email"), len(recipients)))
-
-    sent_count = sum(
-        1 for item in results
-        if item["status"] == "sent"
-    )
-
-    failed_count = sum(
-        1 for item in results
-        if item["status"] == "failed"
-    )
-
-    return jsonify({
-        "success": failed_count == 0,
-        "total": len(recipients),
-        "accepted": sent_count,
-        "failed": failed_count,
-        "results": results
-    }), 200
-
-
-# --------------------------------------------------
-# ERROR HANDLERS
-# --------------------------------------------------
-
-@app.errorhandler(413)
-def request_too_large(error):
-    return json_error(
-        "Request is too large.",
-        413
-    )
-
-
-@app.errorhandler(500)
-def internal_error(error):
-    return json_error(
-        "An internal server error occurred.",
-        500
-    )
-
-
-# --------------------------------------------------
-# VERCEL ENTRY POINT
-# --------------------------------------------------
-
-application = app
+                "detail
