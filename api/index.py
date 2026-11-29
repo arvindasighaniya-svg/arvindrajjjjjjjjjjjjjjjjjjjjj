@@ -361,7 +361,7 @@ def send_single_email(
         return {
             "status": "failed",
             "email": recipient,
-            "detail": "Gmail refused this recipient address."
+            "detail": f"Gmail refused recipient: {refused}"
         }
 
     return {
@@ -506,8 +506,6 @@ def send_batch():
         []
     )
 
-    # Sender validation
-
     if (
         not sender_email.endswith("@gmail.com")
         or not valid_email(sender_email)
@@ -546,8 +544,6 @@ def send_batch():
         return json_error(
             "Recipients must be provided as a list."
         )
-
-    # Recipient validation
 
     recipients = []
     seen = set()
@@ -591,8 +587,6 @@ def send_batch():
             + ", ".join(invalid[:5])
         )
 
-    # Sending results using a small, bounded worker pool.
-    # Each worker reuses one SMTP connection for its assigned recipients.
     results = []
 
     def send_recipient_group(group):
@@ -641,13 +635,13 @@ def send_batch():
                         smtp = None
                         break
 
-                    except smtplib.SMTPRecipientsRefused:
-                        last_error = "Gmail refused this recipient address."
+                    except smtplib.SMTPRecipientsRefused as exc:
+                        last_error = f"Gmail refused recipient: {str(exc)[:180]}"
                         break
 
                     except smtplib.SMTPDataError as exc:
                         code = getattr(exc, "smtp_code", 0)
-                        last_error = str(exc)[:200]
+                        last_error = f"SMTP {code}: {str(exc)[:180]}"
 
                         close_smtp(smtp)
                         smtp = None
@@ -664,7 +658,7 @@ def send_batch():
                         TimeoutError,
                         OSError
                     ) as exc:
-                        last_error = str(exc)[:200]
+                        last_error = f"Connection error: {str(exc)[:180]}"
 
                         close_smtp(smtp)
                         smtp = None
@@ -673,102 +667,10 @@ def send_batch():
                             time.sleep(2)
 
                     except Exception as exc:
-                        last_error = str(exc)[:200]
+                        last_error = f"Send error: {str(exc)[:180]}"
                         close_smtp(smtp)
                         smtp = None
                         break
 
                 if not sent:
-                    group_results.append({
-                        "status": "failed",
-                        "email": recipient,
-                        "detail": last_error
-                    })
-
-        finally:
-            close_smtp(smtp)
-
-        return group_results
-
-    # Distribute recipients across at most MAX_WORKERS groups.
-    worker_count = min(MAX_WORKERS, len(recipients))
-    recipient_groups = [
-        recipients[index::worker_count]
-        for index in range(worker_count)
-    ]
-
-    try:
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            futures = [
-                executor.submit(send_recipient_group, group)
-                for group in recipient_groups
-            ]
-
-            for future in as_completed(futures):
-                try:
-                    results.extend(future.result())
-                except Exception as exc:
-                    results.append({
-                        "status": "failed",
-                        "email": "",
-                        "detail": f"Worker execution failed: {str(exc)[:200]}"
-                    })
-
-    except Exception as exc:
-        return jsonify({
-            "error": "Batch processing failed.",
-            "detail": str(exc)[:200],
-            "results": results
-        }), 502
-
-    # Final response
-
-    result_order = {email: index for index, email in enumerate(recipients)}
-    results.sort(key=lambda item: result_order.get(item.get("email"), len(recipients)))
-
-    accepted = sum(
-        1 for item in results
-        if item["status"] == "accepted"
-    )
-
-    failed = sum(
-        1 for item in results
-        if item["status"] == "failed"
-    )
-
-    return jsonify({
-        "success": failed == 0,
-        "total": len(recipients),
-        "accepted": accepted,
-        "failed": failed,
-        "results": results
-    }), 200
-
-
-# --------------------------------------------------
-# ERROR HANDLERS
-# --------------------------------------------------
-
-@app.errorhandler(413)
-def request_too_large(error):
-
-    return json_error(
-        "Request is too large.",
-        413
-    )
-
-
-@app.errorhandler(500)
-def internal_error(error):
-
-    return json_error(
-        "An internal server error occurred.",
-        500
-    )
-
-
-# --------------------------------------------------
-# VERCEL ENTRY POINT
-# --------------------------------------------------
-
-application = app
+                    group_results.append
