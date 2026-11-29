@@ -253,7 +253,7 @@ def build_email(
         plain_text = html_to_plain_text(personalized_body)
 
         message.set_content(
-            plain_text or "Please view this message in an HTML-compatible email client.",
+            plain_text or "Please view this email in an HTML-compatible email client.",
             charset="utf-8"
         )
 
@@ -618,4 +618,25 @@ def send_batch():
             group_results.extend({
                 "status": "failed",
                 "email": recipient,
-                "detail
+                "detail": f"SMTP connection failed: {str(exc)[:180]}"
+            } for recipient in group)
+
+        finally:
+            if smtp:
+                try:
+                    smtp.quit()
+                except Exception:
+                    pass
+
+        return group_results
+
+    worker_count = min(MAX_WORKERS, len(recipients))
+    recipient_groups = [
+        recipients[index::worker_count]
+        for index in range(worker_count)
+    ]
+
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [
+                executor.submit(send_
