@@ -1,626 +1,839 @@
 
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="csrf-token" content="{{ csrf_token }}">
-  <title>Bulk Email Sender</title>
-
-  <link
-    rel="stylesheet"
-    href="{{ url_for('static', filename='style.css') }}"
-  >
-</head>
-
-<body>
-
-<header class="topbar">
-  <div class="app-title">
-    <span class="plane">➤</span> Bulk Email Sender
-  </div>
-
-  <a class="logout-btn" href="{{ url_for('logout') }}">↪ Logout</a>
-</header>
-
-<main class="dashboard">
-
-  <section class="card compose">
-
-    <h2>🖉 Compose Message</h2>
-
-    <div class="two-col">
-
-      <div>
-        <label for="senderName">Sender Name</label>
-        <input
-          id="senderName"
-          type="text"
-          placeholder="Your name"
-          maxlength="100"
-        >
-      </div>
-
-      <div>
-        <label for="senderEmail">Your Gmail</label>
-        <input
-          id="senderEmail"
-          type="email"
-          placeholder="your@gmail.com"
-          autocomplete="username"
-          required
-        >
-      </div>
-
-      <div>
-        <label for="appPassword">App Password</label>
-
-        <div class="password-wrap">
-          <input
-            id="appPassword"
-            type="password"
-            placeholder="Google App Password"
-            autocomplete="current-password"
-            required
-          >
-
-          <button
-            type="button"
-            id="togglePassword"
-            aria-label="Show or hide password"
-          >◉</button>
-        </div>
-
-        <small>
-          Use your Google App Password, not your normal account password.
-        </small>
-      </div>
-
-      <div>
-        <label for="subject">Email Subject</label>
-        <input
-          id="subject"
-          type="text"
-          placeholder="Email subject"
-          maxlength="200"
-          required
-        >
-      </div>
-
-    </div>
-
-    <div class="body-heading">
-
-      <label for="messageBody">Message Body</label>
-
-      <div class="mode-switch">
-        <button
-          type="button"
-          class="mode active"
-          data-mode="plain"
-        >Plain Text</button>
-
-        <button
-          type="button"
-          class="mode"
-          data-mode="html"
-        >HTML</button>
-      </div>
+import os
+import re
+import hmac
+import ssl
+import smtplib
+import secrets
+import time
+import logging
+import unicodedata
+
+from pathlib import Path
+from html import unescape
+from datetime import timedelta
+from email.message import EmailMessage
+from email.utils import (
+    formataddr,
+    parseaddr,
+    formatdate,
+    make_msgid,
+)
+
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+
+
+# =========================================================
+# APP CONFIGURATION
+# =========================================================
 
-    </div>
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+IS_VERCEL = (
+    os.environ.get("VERCEL", "").lower() == "1"
+    or bool(os.environ.get("VERCEL_ENV"))
+)
 
-    <textarea
-      id="messageBody"
-      class="message-body"
-      placeholder="Write your email message..."
-      required
-    ></textarea>
+SECRET_KEY = os.environ.get("SESSION_SECRET", "").strip()
 
-    <div class="info-strip">
-      <span class="shuffle">⤨</span>
+if IS_VERCEL and len(SECRET_KEY) < 32:
+    raise RuntimeError(
+        "SESSION_SECRET must be configured with at least 32 characters."
+    )
 
-      <div>
-        <strong>Spintax Enabled</strong>
-        <small>Supports {Hello|Hi|Hey} variations.</small>
-      </div>
-    </div>
+if not SECRET_KEY:
+    SECRET_KEY = secrets.token_hex(32)
 
-    <h3 class="security-heading">◈ Spam Protection</h3>
+app = Flask(
+    __name__,
+    template_folder=str(PROJECT_ROOT / "templates"),
+    static_folder=str(PROJECT_ROOT / "static"),
+    static_url_path="/static",
+)
 
-    <div class="consent-row">
-      <input id="consent" type="checkbox">
+app.secret_key = SECRET_KEY
 
-      <label for="consent">
-        I confirm these recipients have agreed to receive this email.
-      </label>
-    </div>
+app.config.update(
+    SESSION_COOKIE_NAME="email_sender_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SECURE=IS_VERCEL,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_PATH="/",
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    SESSION_REFRESH_EACH_REQUEST=True,
+    MAX_CONTENT_LENGTH=1024 * 1024,
+    JSON_SORT_KEYS=False,
+)
 
-    <p class="help-text">
-      Only send messages to recipients who have consented.
-    </p>
 
-    <p class="help-text">
-      The App Password is sent securely to the server for SMTP
-      authentication and is not saved in browser storage.
-    </p>
+# =========================================================
+# LOGGING
+# =========================================================
 
-  </section>
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
-  <div class="right-column">
+# =========================================================
+# EMAIL CONFIGURATION
+# =========================================================
 
-    <section class="card recipients-card">
+SMTP_HOST = "smtp.gmail.com"
+SMTP_PORT = 465
+SMTP_TIMEOUT = 25
 
-      <div class="section-heading">
+MAX_RECIPIENTS = 25
+MAX_SUBJECT_LENGTH = 200
+MAX_BODY_LENGTH = 100000
 
-        <div>
-          <h2>♟ Recipients</h2>
-          <p>
-            Paste emails (comma separated, new lines, or Excel copy)
-          </p>
-        </div>
+# Minimum delay between messages in one batch.
+# This is for responsible sending, not spam-filter evasion.
+SEND_DELAY_SECONDS = 2
 
-        <span id="foundBadge" class="badge">0 found</span>
+EMAIL_PATTERN = re.compile(
+    r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+)
 
-      </div>
 
-      <textarea
-        id="recipients"
-        class="recipient-input"
-        placeholder="person@example.com&#10;another@example.com"
-      ></textarea>
+# =========================================================
+# GENERAL HELPERS
+# =========================================================
 
-      <small>Maximum 25 recipients per batch.</small>
+def json_error(message, status=400):
+    return jsonify({
+        "success": False,
+        "error": message,
+    }), status
 
-    </section>
 
+def clean_text(value):
+    if not isinstance(value, str):
+        return ""
 
-    <section class="card progress-card">
+    value = unicodedata.normalize("NFKC", value)
 
-      <h2>◔ Progress Monitor</h2>
+    return value.strip()
 
-      <div class="stats-grid">
 
-        <div class="stat">
-          <span>TOTAL</span>
-          <strong id="total">0</strong>
-        </div>
+def clean_email(value):
+    value = clean_text(value)
 
-        <div class="stat">
-          <span>SENT</span>
-          <strong class="green" id="sent">0</strong>
-        </div>
+    if not value:
+        return ""
 
-        <div class="stat">
-          <span>FAILED / UNKNOWN</span>
-          <strong class="red" id="failed">0</strong>
-        </div>
+    return value.lower()
 
-        <div class="stat">
-          <span>REMAINING</span>
-          <strong class="orange" id="remaining">0</strong>
-        </div>
 
-      </div>
+def valid_email(value):
+    if not isinstance(value, str):
+        return False
 
-      <div class="progress-track">
-        <div id="progressBar"></div>
-      </div>
+    value = value.strip()
 
-      <p id="status" class="status" role="status" aria-live="polite">
-        Ready to send
-      </p>
+    if len(value) > 254:
+        return False
 
-      <div class="action-row">
+    if not EMAIL_PATTERN.fullmatch(value):
+        return False
 
-        <button
-          id="sendBtn"
-          class="send-btn"
-          type="button"
-        >➤ Send All</button>
+    parsed_name, parsed_email = parseaddr(value)
 
-        <button
-          id="stopBtn"
-          class="stop-btn"
-          type="button"
-          disabled
-        >■ Stop Sending</button>
+    return parsed_email == value and not parsed_name
 
-      </div>
 
-      <div id="results" class="results"></div>
+def safe_header(value, max_length=200):
+    value = clean_text(value)
 
-    </section>
+    if "\r" in value or "\n" in value:
+        raise ValueError("Invalid header value.")
 
-  </div>
+    if len(value) > max_length:
+        raise ValueError("Header value is too long.")
 
-</main>
+    return value
 
 
-<script>
-(() => {
-  "use strict";
+def recipient_address(value):
+    if isinstance(value, str):
+        return clean_email(value)
 
-  const $ = (id) => document.getElementById(id);
+    if isinstance(value, dict):
+        return clean_email(value.get("email", ""))
 
-  let mode = "plain";
-  let busy = false;
-  let stopped = false;
+    return ""
 
-  const sendButton = $("sendBtn");
-  const stopButton = $("stopBtn");
-  const statusElement = $("status");
 
-  // -----------------------------------------------
-  // CSRF TOKEN
-  // -----------------------------------------------
+# =========================================================
+# SPINTAX
+# =========================================================
 
-  function getCsrfToken() {
-    const element = document.querySelector(
-      'meta[name="csrf-token"]'
-    );
+SPINTAX_PATTERN = re.compile(r"\{([^{}]+)\}")
 
-    return element ? element.content : "";
-  }
 
+def expand_spintax(text):
+    if not isinstance(text, str):
+        return ""
 
-  // -----------------------------------------------
-  // PASSWORD VISIBILITY
-  // -----------------------------------------------
+    def replace_match(match):
+        choices = match.group(1).split("|")
 
-  $("togglePassword").addEventListener("click", () => {
-    const field = $("appPassword");
+        if not choices:
+            return ""
 
-    field.type =
-      field.type === "password" ? "text" : "password";
-  });
+        # Only supports simple user-authored alternatives.
+        return choices[secrets.randbelow(len(choices))].strip()
 
+    previous = None
 
-  // -----------------------------------------------
-  // MESSAGE MODE
-  // -----------------------------------------------
+    while previous != text:
+        previous = text
+        text = SPINTAX_PATTERN.sub(replace_match, text)
 
-  document.querySelectorAll(".mode").forEach((button) => {
+    return text
 
-    button.addEventListener("click", () => {
 
-      mode = button.dataset.mode;
+# =========================================================
+# HTML TO TEXT
+# =========================================================
 
-      document.querySelectorAll(".mode").forEach((item) => {
-        item.classList.toggle("active", item === button);
-      });
+def html_to_plain_text(value):
+    value = re.sub(
+        r"(?i)<br\s*/?>",
+        "\n",
+        value,
+    )
 
-    });
+    value = re.sub(
+        r"(?i)</(p|div|h[1-6]|li)>",
+        "\n",
+        value,
+    )
 
-  });
+    value = re.sub(
+        r"<[^>]+>",
+        "",
+        value,
+    )
 
+    value = unescape(value)
 
-  // -----------------------------------------------
-  // RECIPIENTS
-  // -----------------------------------------------
+    return value.strip()
 
-  function getRecipients() {
 
-    return [
-      ...new Set(
-        $("recipients").value
-          .split(/[\n,;\t]+/)
-          .map((value) => value.trim())
-          .filter(Boolean)
-      )
-    ];
+# =========================================================
+# PERSONALIZATION
+# =========================================================
 
-  }
+def personalize_text(text, recipient, sender_name=""):
+    email = recipient
 
+    username = email.split("@", 1)[0]
 
-  function updateFound() {
+    name = username.replace(".", " ")
+    name = name.replace("_", " ")
+    name = name.replace("-", " ")
+    name = name.title()
 
-    $("foundBadge").textContent =
-      `${getRecipients().length} found`;
-
-  }
-
-
-  $("recipients").addEventListener(
-    "input",
-    updateFound
-  );
-
-
-  // -----------------------------------------------
-  // DISPLAY RESULT SAFELY
-  // -----------------------------------------------
-
-  function showResult(item) {
-
-    const row = document.createElement("div");
-
-    row.className = `result-row ${item.status || "failed"}`;
-
-    row.textContent =
-      `${String(item.status || "failed").toUpperCase()} — ` +
-      `${item.email || "Unknown recipient"}: ` +
-      `${item.detail || "No additional information."}`;
-
-    $("results").prepend(row);
-
-  }
-
-
-  // -----------------------------------------------
-  // STOP SENDING
-  // -----------------------------------------------
-
-  stopButton.addEventListener("click", () => {
-
-    stopped = true;
-
-    statusElement.textContent =
-      "Stop requested. The current SMTP request may still finish.";
-
-    stopButton.disabled = true;
-
-  });
-
-
-  // -----------------------------------------------
-  // SEND REQUEST
-  // -----------------------------------------------
-
-  async function sendBatch(batch, payload) {
-
-    const csrfToken = getCsrfToken();
-
-    if (!csrfToken) {
-      throw new Error(
-        "Security token is missing. Refresh the page and log in again."
-      );
+    replacements = {
+        "{{email}}": email,
+        "{{username}}": username,
+        "{{name}}": name,
+        "{{sender_name}}": sender_name,
     }
 
-    const response = await fetch("/send-batch", {
+    for key, value in replacements.items():
+        text = text.replace(key, value)
 
-      method: "POST",
+    return text
 
-      credentials: "same-origin",
 
-      headers: {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "X-CSRF-Token": csrfToken
-      },
+# =========================================================
+# EMAIL CREATION
+# =========================================================
 
-      body: JSON.stringify({
-        ...payload,
-        recipients: batch
-      })
+def build_email(
+    sender_name,
+    sender_email,
+    recipient,
+    subject,
+    body,
+    html_mode=False,
+):
+    message = EmailMessage()
 
-    });
+    sender_name = safe_header(sender_name, 100)
+    sender_email = clean_email(sender_email)
+    recipient = clean_email(recipient)
 
-    let data;
+    subject = safe_header(
+        expand_spintax(subject),
+        MAX_SUBJECT_LENGTH,
+    )
 
-    try {
-      data = await response.json();
-    } catch {
-      throw new Error(
-        "The server returned an invalid response. Please try again."
-      );
+    body = expand_spintax(body)
+
+    body = personalize_text(
+        body,
+        recipient,
+        sender_name,
+    )
+
+    subject = personalize_text(
+        subject,
+        recipient,
+        sender_name,
+    )
+
+    message["From"] = formataddr(
+        (sender_name, sender_email)
+    )
+
+    message["To"] = recipient
+    message["Subject"] = subject
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid()
+
+    if html_mode:
+        message.add_alternative(
+            body,
+            subtype="html",
+        )
+
+        plain_body = html_to_plain_text(body)
+
+        message.set_content(
+            plain_body or "Please view this email in an HTML-capable email client."
+        )
+
+    else:
+        message.set_content(body)
+
+    return message
+
+
+# =========================================================
+# SMTP CONNECTION
+# =========================================================
+
+def create_smtp_connection(sender_email, app_password):
+    if not valid_email(sender_email):
+        raise ValueError("Invalid Gmail address.")
+
+    if not app_password:
+        raise ValueError("Gmail App Password is required.")
+
+    context = ssl.create_default_context()
+
+    smtp = smtplib.SMTP_SSL(
+        SMTP_HOST,
+        SMTP_PORT,
+        timeout=SMTP_TIMEOUT,
+        context=context,
+    )
+
+    smtp.login(
+        sender_email,
+        app_password,
+    )
+
+    return smtp
+
+
+# =========================================================
+# SEND ONE EMAIL
+# =========================================================
+
+def send_single_email(
+    smtp,
+    sender_email,
+    sender_name,
+    recipient,
+    subject,
+    body,
+    html_mode=False,
+):
+    message = build_email(
+        sender_name=sender_name,
+        sender_email=sender_email,
+        recipient=recipient,
+        subject=subject,
+        body=body,
+        html_mode=html_mode,
+    )
+
+    refused = smtp.send_message(
+        message,
+        from_addr=sender_email,
+        to_addrs=[recipient],
+    )
+
+    if refused:
+        raise smtplib.SMTPRecipientsRefused(refused)
+
+    return True
+
+
+# =========================================================
+# FAILED RESULT
+# =========================================================
+
+def failed_result(email, message, status="failed"):
+    return {
+        "email": email,
+        "status": status,
+        "message": message,
     }
 
-    if (response.status === 401) {
 
-      throw new Error(
-        "Your session has expired. Please log in again."
-      );
+# =========================================================
+# LOGIN REQUIRED
+# =========================================================
 
-    }
-
-    if (response.status === 403) {
-
-      throw new Error(
-        data.error ||
-        "Security token is invalid. Refresh the page and try again."
-      );
-
-    }
-
-    if (!response.ok) {
-
-      throw new Error(
-        data.error || `Request failed (${response.status}).`
-      );
-
-    }
-
-    if (!Array.isArray(data.results)) {
-
-      throw new Error(
-        "The server response did not contain email results."
-      );
-
-    }
-
-    return data;
-
-  }
+def is_logged_in():
+    return session.get("logged_in") is True
 
 
-  // -----------------------------------------------
-  // SEND ALL
-  // -----------------------------------------------
+# =========================================================
+# HOME
+# =========================================================
 
-  sendButton.addEventListener("click", async () => {
+@app.route("/", methods=["GET"])
+def index():
+    if not is_logged_in():
+        return redirect(url_for("login"))
 
-    if (busy) return;
+    if not session.get("csrf_token"):
+        session["csrf_token"] = secrets.token_urlsafe(32)
 
-    const recipients = getRecipients();
+    return render_template(
+        "index.html",
+        csrf_token=session["csrf_token"],
+    )
 
-    const senderEmail = $("senderEmail").value.trim();
-    const appPassword = $("appPassword").value.trim();
-    const senderName = $("senderName").value.trim();
-    const subject = $("subject").value.trim();
-    const body = $("messageBody").value.trim();
 
-    // INPUT VALIDATION
+# =========================================================
+# LOGIN
+# =========================================================
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        if is_logged_in():
+            return redirect(url_for("index"))
+
+        return render_template("login.html")
+
+    configured_password = os.environ.get(
+        "LOGIN_PASSWORD",
+        "",
+    )
+
+    if not configured_password:
+        return "LOGIN_PASSWORD is not configured.", 500
+
+    submitted_password = request.form.get(
+        "password",
+        "",
+    )
+
+    if not hmac.compare_digest(
+        submitted_password,
+        configured_password,
+    ):
+        return render_template(
+            "login.html",
+            error="Incorrect password. Please try again.",
+        ), 401
+
+    session.clear()
+
+    session["logged_in"] = True
+    session["csrf_token"] = secrets.token_urlsafe(32)
+    session.permanent = True
+
+    return redirect(url_for("index"))
+
+
+# =========================================================
+# LOGOUT
+# =========================================================
+
+@app.route("/logout", methods=["GET", "POST"])
+def logout():
+    session.clear()
+
+    return redirect(url_for("login"))
+
+
+# =========================================================
+# SEND BATCH
+# =========================================================
+
+@app.route("/send-batch", methods=["POST"])
+def send_batch():
+
+    # Login check
+    if not is_logged_in():
+        return json_error(
+            "Your session has expired. Please sign in again.",
+            401,
+        )
+
+    # CSRF check
+    csrf_header = request.headers.get(
+        "X-CSRF-Token",
+        "",
+    )
+
+    csrf_session = session.get(
+        "csrf_token",
+        "",
+    )
 
     if (
-      !senderEmail ||
-      !appPassword ||
-      !subject ||
-      !body ||
-      recipients.length === 0
-    ) {
+        not csrf_header
+        or not csrf_session
+        or not hmac.compare_digest(
+            csrf_header,
+            csrf_session,
+        )
+    ):
+        return json_error(
+            "Security token is invalid. Refresh the page and try again.",
+            403,
+        )
 
-      statusElement.textContent =
-        "Fill in Gmail, App Password, recipients, subject, and message.";
+    data = request.get_json(silent=True)
 
-      return;
+    if not isinstance(data, dict):
+        return json_error("Invalid JSON request.")
 
-    }
+    # Sender details
+    sender_email = clean_email(
+        data.get("senderEmail", "")
+    )
 
-    if (recipients.length > 25) {
+    sender_name = clean_text(
+        data.get("senderName", "")
+    )
 
-      statusElement.textContent =
-        "Maximum 25 recipients allowed.";
+    app_password = clean_text(
+        data.get("appPassword", "")
+    )
 
-      return;
+    subject = clean_text(
+        data.get("subject", "")
+    )
 
-    }
+    body = data.get("body", "")
 
-    if (!$("consent").checked) {
+    html_mode = data.get(
+        "htmlMode",
+        False,
+    )
 
-      statusElement.textContent =
-        "Confirm recipient permission first.";
+    consent_confirmed = data.get(
+        "consentConfirmed",
+        False,
+    )
 
-      return;
+    # Validate sender
+    if not valid_email(sender_email):
+        return json_error(
+            "Please enter a valid Gmail address."
+        )
 
-    }
+    if len(app_password) < 16:
+        return json_error(
+            "Please enter a valid Gmail App Password."
+        )
 
-    if (!getCsrfToken()) {
+    if len(sender_name) > 100:
+        return json_error(
+            "Sender name is too long."
+        )
 
-      statusElement.textContent =
-        "Security token is missing. Refresh the page and log in again.";
+    if not subject:
+        return json_error(
+            "Email subject is required."
+        )
 
-      return;
+    if len(subject) > MAX_SUBJECT_LENGTH:
+        return json_error(
+            "Subject is too long."
+        )
 
-    }
+    if not isinstance(body, str) or not body.strip():
+        return json_error(
+            "Email message is required."
+        )
 
-    // START
+    if len(body) > MAX_BODY_LENGTH:
+        return json_error(
+            "Email message is too long."
+        )
 
-    busy = true;
-    stopped = false;
+    if not isinstance(html_mode, bool):
+        return json_error(
+            "Invalid email mode."
+        )
 
-    sendButton.disabled = true;
-    stopButton.disabled = false;
+    # Consent is mandatory.
+    if consent_confirmed is not True:
+        return json_error(
+            "Please confirm that all recipients have explicitly opted in."
+        )
 
-    $("results").replaceChildren();
+    # Recipient list
+    recipients = data.get("recipients")
 
-    let sent = 0;
-    let failed = 0;
-    let processed = 0;
+    if not isinstance(recipients, list):
+        return json_error(
+            "Recipients must be a list."
+        )
 
-    $("total").textContent = recipients.length;
-    $("sent").textContent = "0";
-    $("failed").textContent = "0";
-    $("remaining").textContent = recipients.length;
+    if not recipients:
+        return json_error(
+            "Please add at least one recipient."
+        )
 
-    $("progressBar").style.width = "0%";
+    if len(recipients) > MAX_RECIPIENTS:
+        return json_error(
+            f"Maximum {MAX_RECIPIENTS} recipients are allowed per batch."
+        )
 
-    statusElement.textContent = "Sending...";
+    # Validate and deduplicate
+    valid_recipients = []
+    seen = set()
+    invalid_recipients = []
 
-    const payload = {
-      senderEmail,
-      appPassword,
-      senderName,
-      subject,
-      body,
-      htmlMode: mode === "html",
-      consentConfirmed: $("consent").checked
-    };
+    for item in recipients:
+        email = recipient_address(item)
 
-    try {
+        if not email or not valid_email(email):
+            invalid_recipients.append(str(item)[:254])
+            continue
 
-      // BATCH SIZE: 8
+        if email in seen:
+            continue
 
-      for (
-        let start = 0;
-        start < recipients.length;
-        start += 8
-      ) {
+        seen.add(email)
+        valid_recipients.append(email)
 
-        if (stopped) break;
+    if invalid_recipients:
+        return jsonify({
+            "success": False,
+            "error": "One or more recipient addresses are invalid.",
+            "invalid_recipients": invalid_recipients,
+        }), 400
 
-        const batch = recipients.slice(start, start + 8);
+    if not valid_recipients:
+        return json_error(
+            "No valid recipients were provided."
+        )
 
-        const data = await sendBatch(batch, payload);
+    # Prevent sending to the sender's own address.
+    if sender_email in valid_recipients:
+        return json_error(
+            "The sender address cannot be included as a recipient."
+        )
 
-        for (const item of data.results) {
+    results = []
+    accepted = 0
+    failed = 0
+    unknown = 0
 
-          showResult(item);
+    smtp = None
 
-          if (item.status === "sent") {
-            sent++;
-          } else {
-            failed++;
-          }
+    try:
+        smtp = create_smtp_connection(
+            sender_email,
+            app_password,
+        )
 
-          processed++;
+        for index, recipient in enumerate(valid_recipients):
 
-        }
+            try:
+                send_single_email(
+                    smtp=smtp,
+                    sender_email=sender_email,
+                    sender_name=sender_name,
+                    recipient=recipient,
+                    subject=subject,
+                    body=body,
+                    html_mode=html_mode,
+                )
 
-        $("sent").textContent = sent;
-        $("failed").textContent = failed;
+                accepted += 1
 
-        $("remaining").textContent =
-          recipients.length - processed;
+                results.append({
+                    "email": recipient,
+                    "status": "sent",
+                    "message": "Accepted by the SMTP server.",
+                })
 
-        $("progressBar").style.width =
-          `${Math.round(
-            processed / recipients.length * 100
-          )}%`;
+            except smtplib.SMTPRecipientsRefused:
+                failed += 1
 
-        statusElement.textContent =
-          `Processed ${processed} of ${recipients.length}`;
+                results.append(
+                    failed_result(
+                        recipient,
+                        "Recipient was refused by the SMTP server.",
+                    )
+                )
 
-      }
+            except smtplib.SMTPAuthenticationError:
+                failed += 1
+
+                results.append(
+                    failed_result(
+                        recipient,
+                        "Gmail authentication failed.",
+                    )
+                )
+
+                # Authentication errors affect the whole connection.
+                break
+
+            except (
+                smtplib.SMTPServerDisconnected,
+                TimeoutError,
+                OSError,
+            ) as exc:
+                # SMTP may have accepted the message before the
+                # connection failed. Do not retry automatically.
+                unknown += 1
+
+                results.append(
+                    failed_result(
+                        recipient,
+                        "Delivery outcome is unknown. Check the mailbox before retrying.",
+                        status="unknown",
+                    )
+                )
+
+                logger.warning(
+                    "SMTP outcome unknown for recipient: %s (%s)",
+                    recipient,
+                    type(exc).__name__,
+                )
+
+                break
+
+            except smtplib.SMTPException as exc:
+                failed += 1
+
+                results.append(
+                    failed_result(
+                        recipient,
+                        "SMTP error: " + str(exc)[:250],
+                    )
+                )
+
+            except Exception:
+                failed += 1
+
+                logger.exception(
+                    "Unexpected sending error."
+                )
+
+                results.append(
+                    failed_result(
+                        recipient,
+                        "Unexpected error while preparing or sending this email.",
+                    )
+                )
+
+            # Controlled sending interval.
+            if index < len(valid_recipients) - 1:
+                time.sleep(SEND_DELAY_SECONDS)
+
+    except smtplib.SMTPAuthenticationError:
+        return json_error(
+            "Gmail login failed. Check your Gmail address and App Password.",
+            401,
+        )
+
+    except (TimeoutError, OSError, smtplib.SMTPException) as exc:
+        logger.exception("SMTP connection failed.")
+
+        return json_error(
+            "Could not connect to Gmail SMTP: " + str(exc)[:250],
+            502,
+        )
+
+    finally:
+        if smtp is not None:
+            try:
+                smtp.quit()
+            except Exception:
+                try:
+                    smtp.close()
+                except Exception:
+                    pass
+
+    total = len(valid_recipients)
+
+    return jsonify({
+        "success": failed == 0 and unknown == 0,
+        "total": total,
+        "accepted": accepted,
+        "failed": failed,
+        "unknown": unknown,
+        "results": results,
+    })
 
 
-      // FINAL STATUS
+# =========================================================
+# ERROR HANDLERS
+# =========================================================
 
-      if (stopped) {
-
-        statusElement.textContent =
-          `Stopped. SMTP accepted: ${sent}; failed/unknown: ${failed}.`;
-
-      } else {
-
-        statusElement.textContent =
-          `Finished. SMTP accepted: ${sent}; failed/unknown: ${failed}.`;
-
-      }
-
-    } catch (error) {
-
-      statusElement.textContent =
-        `Error: ${error.message}`;
-
-    } finally {
-
-      busy = false;
-
-      sendButton.disabled = false;
-      stopButton.disabled = true;
-
-    }
-
-  });
+@app.errorhandler(413)
+def request_too_large(error):
+    return json_error(
+        "Request is too large.",
+        413,
+    )
 
 
-  // INITIAL COUNTER
+@app.errorhandler(404)
+def not_found(error):
+    return json_error(
+        "Requested page was not found.",
+        404,
+    )
 
-  updateFound();
 
-})();
-</script>
+@app.errorhandler(405)
+def method_not_allowed(error):
+    return json_error(
+        "This request method is not allowed.",
+        405,
+    )
 
-</body>
-</html>
+
+@app.errorhandler(500)
+def internal_server_error(error):
+    logger.exception("Internal server error.")
+
+    return json_error(
+        "An internal server error occurred. Check Vercel logs.",
+        500,
+    )
+
+
+# =========================================================
+# VERCEL ENTRY POINT
+# =========================================================
+
+application = app
