@@ -1,4 +1,3 @@
-
 import os
 import re
 import hmac
@@ -131,7 +130,7 @@ def clean_email(value):
     if not value:
         return ""
 
-    return value.lower()
+    return value.replace(" ", "").lower()
 
 
 def valid_email(value):
@@ -165,10 +164,10 @@ def safe_header(value, max_length=200):
 
 def recipient_address(value):
     if isinstance(value, str):
-        return clean_email(value)
+        return clean_email(value.replace('"', "").replace("'", ""))
 
     if isinstance(value, dict):
-        return clean_email(value.get("email", ""))
+        return clean_email(str(value.get("email", "")).replace('"', "").replace("'", ""))
 
     return ""
 
@@ -194,9 +193,11 @@ def expand_spintax(text):
         return choices[secrets.randbelow(len(choices))].strip()
 
     previous = None
+    steps = 0
 
-    while previous != text:
+    while previous != text and steps < 50:
         previous = text
+        steps += 1
         text = SPINTAX_PATTERN.sub(replace_match, text)
 
     return text
@@ -227,6 +228,12 @@ def html_to_plain_text(value):
 
     value = unescape(value)
 
+    value = re.sub(
+        r"\n{3,}",
+        "\n\n",
+        value,
+    )
+
     return value.strip()
 
 
@@ -242,7 +249,7 @@ def personalize_text(text, recipient, sender_name=""):
     name = username.replace(".", " ")
     name = name.replace("_", " ")
     name = name.replace("-", " ")
-    name = name.title()
+    name = name.title().strip() or username
 
     replacements = {
         "{{email}}": email,
@@ -294,29 +301,44 @@ def build_email(
         sender_name,
     )
 
-    message["From"] = formataddr(
-        (sender_name, sender_email)
+    message["From"] = (
+        formataddr((sender_name, sender_email))
+        if sender_name
+        else sender_email
     )
 
     message["To"] = recipient
+    message["Reply-To"] = sender_email
     message["Subject"] = subject
-    message["Date"] = formatdate(localtime=True)
-    message["Message-ID"] = make_msgid()
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid(
+        domain=sender_email.split("@", 1)[1]
+    )
 
     if html_mode:
-        message.add_alternative(
-            body,
-            subtype="html",
-        )
-
         plain_body = html_to_plain_text(body)
 
         message.set_content(
-            plain_body or "Please view this email in an HTML-capable email client."
+            plain_body or "Please view this email in an HTML-compatible email client.",
+            charset="utf-8",
+        )
+
+        message.add_alternative(
+            body,
+            subtype="html",
+            charset="utf-8",
         )
 
     else:
-        message.set_content(body)
+        clean_plain = (
+            html_to_plain_text(body)
+            if "<" in body and ">" in body
+            else body
+        )
+        message.set_content(
+            clean_plain,
+            charset="utf-8",
+        )
 
     return message
 
@@ -341,12 +363,18 @@ def create_smtp_connection(sender_email, app_password):
         context=context,
     )
 
-    smtp.login(
-        sender_email,
-        app_password,
-    )
-
-    return smtp
+    try:
+        smtp.login(
+            sender_email,
+            app_password,
+        )
+        return smtp
+    except Exception:
+        try:
+            smtp.close()
+        except Exception:
+            pass
+        raise
 
 
 # =========================================================
@@ -439,7 +467,10 @@ def login():
     )
 
     if not configured_password:
-        return "LOGIN_PASSWORD is not configured.", 500
+        return render_template(
+            "login.html",
+            error="LOGIN_PASSWORD is not configured.",
+        ), 500
 
     submitted_password = request.form.get(
         "password",
@@ -529,7 +560,7 @@ def send_batch():
 
     app_password = clean_text(
         data.get("appPassword", "")
-    )
+    ).replace(" ", "")
 
     subject = clean_text(
         data.get("subject", "")
@@ -768,7 +799,7 @@ def send_batch():
         logger.exception("SMTP connection failed.")
 
         return json_error(
-            "Could not connect to Gmail SMTP: " + str(exc)[:250],
+            "Could not connect to Gmail SMTP: " + str(exc)[:200],
             502,
         )
 
