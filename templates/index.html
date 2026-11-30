@@ -1,520 +1,262 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Email Sender</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
-    <style>
-        .sender-container {
-            max-width: 900px;
-            margin: 30px auto;
-            padding: 24px;
-        }
-
-        .sender-container h1 {
-            margin-bottom: 8px;
-        }
-
-        .sender-form {
-            display: grid;
-            gap: 15px;
-        }
-
-        .sender-form label {
-            display: block;
-            font-weight: 600;
-            margin-bottom: 6px;
-        }
-
-        .sender-form input,
-        .sender-form textarea {
-            width: 100%;
-            box-sizing: border-box;
-            padding: 11px;
-            border: 1px solid #ccc;
-            border-radius: 6px;
-            font: inherit;
-        }
-
-        .sender-form textarea {
-            min-height: 130px;
-            resize: vertical;
-        }
-
-        .sender-form input[type="checkbox"] {
-            width: auto;
-        }
-
-        .form-row {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 15px;
-        }
-
-        .form-actions {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 10px;
-            margin-top: 8px;
-        }
-
-        .form-actions button {
-            padding: 12px 20px;
-            border: 0;
-            border-radius: 6px;
-            cursor: pointer;
-            font-weight: 600;
-        }
-
-        #sendButton {
-            background: #1769e0;
-            color: white;
-        }
-
-        #stopButton {
-            background: #d93025;
-            color: white;
-        }
-
-        #stopButton:disabled,
-        #sendButton:disabled {
-            opacity: .55;
-            cursor: not-allowed;
-        }
-
-        .status-panel {
-            margin-top: 22px;
-            padding: 15px;
-            border: 1px solid #ddd;
-            border-radius: 8px;
-        }
-
-        .status-counts {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 18px;
-            margin: 12px 0;
-        }
-
-        .status-message {
-            white-space: pre-wrap;
-            overflow-wrap: anywhere;
-            margin-top: 12px;
-        }
-
-        .result-list {
-            max-height: 300px;
-            overflow-y: auto;
-            padding-left: 20px;
-        }
-
-        .result-list li {
-            margin: 7px 0;
-            overflow-wrap: anywhere;
-        }
-
-        .success-text {
-            color: #16803c;
-        }
-
-        .error-text {
-            color: #c62828;
-        }
-
-        .warning-text {
-            color: #a15c00;
-        }
-
-        @media (max-width: 650px) {
-            .form-row {
-                grid-template-columns: 1fr;
-            }
-
-            .sender-container {
-                margin: 12px;
-                padding: 15px;
-            }
-        }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Bulk Email Sender</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
-
 <body>
+<header class="topbar">
+  <div class="app-title"><span class="plane">➤</span> Bulk Email Sender</div>
+  <a class="logout-btn" href="{{ url_for('logout') }}">↪ Logout</a>
+</header>
 
-<div class="sender-container">
+<main class="dashboard">
+  <section class="card compose">
+    <h2>🖉 Compose Message</h2>
 
-    <h1>Email Sender</h1>
-    <p>Send emails to recipients who have explicitly agreed to receive them.</p>
-
-    <form id="senderForm" class="sender-form">
-
-        <div class="form-row">
-            <div>
-                <label for="senderEmail">Gmail Address</label>
-                <input
-                    type="email"
-                    id="senderEmail"
-                    name="senderEmail"
-                    placeholder="yourname@gmail.com"
-                    autocomplete="username"
-                    required
-                >
-            </div>
-
-            <div>
-                <label for="appPassword">Gmail App Password</label>
-                <input
-                    type="password"
-                    id="appPassword"
-                    name="appPassword"
-                    placeholder="Enter Gmail App Password"
-                    autocomplete="new-password"
-                    required
-                >
-            </div>
+    <div class="two-col">
+      <div>
+        <label for="senderName">Sender Name</label>
+        <input id="senderName" placeholder="Your name" maxlength="100">
+      </div>
+      <div>
+        <label for="senderEmail">Your Gmail</label>
+        <input id="senderEmail" type="email" placeholder="your@gmail.com"
+               autocomplete="username" required>
+      </div>
+      <div>
+        <label for="appPassword">App Password</label>
+        <div class="password-wrap">
+          <input id="appPassword" type="password"
+                 placeholder="Google App Password"
+                 autocomplete="current-password" required>
+          <button type="button" id="togglePassword"
+                  aria-label="Show or hide password">◉</button>
         </div>
+        <small>Use your Google App Password, not your normal account password.</small>
+      </div>
+      <div>
+        <label for="subject">Email Subject</label>
+        <input id="subject" placeholder="Email subject" maxlength="200" required>
+      </div>
+    </div>
 
+    <div class="body-heading">
+      <label for="messageBody">Message Body</label>
+      <div class="mode-switch">
+        <button type="button" class="mode active" data-mode="plain">Plain Text</button>
+        <button type="button" class="mode" data-mode="html">HTML</button>
+      </div>
+    </div>
+
+    <textarea id="messageBody" class="message-body"
+              placeholder="Write your email message..." required></textarea>
+
+    <div class="info-strip">
+      <span class="shuffle">⤨</span>
+      <div>
+        <strong>Spintax Enabled</strong>
+        <small>Supports {Hello|Hi|Hey} variations.</small>
+      </div>
+    </div>
+
+    <h3 class="security-heading">◈ Spam Protection</h3>
+    <div class="consent-row">
+      <input id="consent" type="checkbox">
+      <label for="consent">I confirm these recipients have agreed to receive this email.</label>
+    </div>
+    <p class="help-text">Only send messages to recipients who have consented.</p>
+    <p class="help-text">The App Password remains in this form after sending. It is not saved to browser storage.</p>
+  </section>
+
+  <div class="right-column">
+    <section class="card recipients-card">
+      <div class="section-heading">
         <div>
-            <label for="senderName">Sender Name</label>
-            <input
-                type="text"
-                id="senderName"
-                name="senderName"
-                placeholder="Your Name"
-                maxlength="100"
-            >
+          <h2>♟ Recipients</h2>
+          <p>Paste emails (comma separated, new lines, or Excel copy)</p>
         </div>
-
-        <div>
-            <label for="recipients">Recipient Email Addresses</label>
-            <textarea
-                id="recipients"
-                name="recipients"
-                placeholder="recipient1@example.com&#10;recipient2@example.com"
-                required
-            ></textarea>
-            <small>Enter one email address per line. Maximum 25 recipients.</small>
-        </div>
-
-        <div>
-            <label for="subject">Email Subject</label>
-            <input
-                type="text"
-                id="subject"
-                name="subject"
-                placeholder="Enter email subject"
-                maxlength="200"
-                required
-            >
-        </div>
-
-        <div>
-            <label for="body">Email Message</label>
-            <textarea
-                id="body"
-                name="body"
-                placeholder="Write your email message here..."
-                required
-            ></textarea>
-            <small>
-                Personalization variables:
-                &#123;&#123;name&#125;&#125;,
-                &#123;&#123;username&#125;&#125;,
-                &#123;&#123;email&#125;&#125;.
-                Spintax: {Hello|Hi|Hey}.
-            </small>
-        </div>
-
-        <div>
-            <label>
-                <input type="checkbox" id="htmlMode" name="htmlMode">
-                Send message as HTML
-            </label>
-        </div>
-
-        <div>
-            <label>
-                <input
-                    type="checkbox"
-                    id="consentConfirmed"
-                    name="consentConfirmed"
-                    required
-                >
-                I confirm that all recipients have explicitly opted in to receive these emails.
-            </label>
-        </div>
-
-        <div class="form-actions">
-            <button type="submit" id="sendButton">Send Emails</button>
-            <button type="button" id="stopButton" disabled>Stop Sending</button>
-        </div>
-
-    </form>
-
-    <section class="status-panel">
-        <h2>Sending Status</h2>
-
-        <div class="status-counts">
-            <div>Total: <strong id="totalCount">0</strong></div>
-            <div>Accepted: <strong id="acceptedCount">0</strong></div>
-            <div>Failed: <strong id="failedCount">0</strong></div>
-            <div>Unknown: <strong id="unknownCount">0</strong></div>
-        </div>
-
-        <p id="statusMessage" class="status-message" aria-live="polite">
-            Ready to send.
-        </p>
-
-        <h3>Results</h3>
-        <ul id="resultList" class="result-list"></ul>
+        <span id="foundBadge" class="badge">0 found</span>
+      </div>
+      <textarea id="recipients" class="recipient-input"
+                placeholder="person@example.com&#10;another@example.com"></textarea>
+      <small>Maximum 25 recipients per batch.</small>
     </section>
 
-</div>
+    <section class="card progress-card">
+      <h2>◔ Progress Monitor</h2>
+      <div class="stats-grid">
+        <div class="stat"><span>TOTAL</span><strong id="total">0</strong></div>
+        <div class="stat"><span>SENT</span><strong class="green" id="sent">0</strong></div>
+        <div class="stat"><span>FAILED</span><strong class="red" id="failed">0</strong></div>
+        <div class="stat"><span>REMAINING</span><strong class="orange" id="remaining">0</strong></div>
+      </div>
+
+      <div class="progress-track"><div id="progressBar"></div></div>
+      <p id="status" class="status" role="status">Ready to send</p>
+
+      <div class="action-row">
+        <button id="sendBtn" class="send-btn" type="button">➤ Send All</button>
+        <button id="stopBtn" class="stop-btn" type="button" disabled>■ Stop Sending</button>
+      </div>
+      <div id="results" class="results"></div>
+    </section>
+  </div>
+</main>
 
 <script>
 (() => {
-    "use strict";
+  const $ = id => document.getElementById(id);
+  let mode = "plain";
+  let busy = false;
+  let stopped = false;
 
-    const form = document.getElementById("senderForm");
-    const sendButton = document.getElementById("sendButton");
-    const stopButton = document.getElementById("stopButton");
+  $("togglePassword").addEventListener("click", () => {
+    const field = $("appPassword");
+    field.type = field.type === "password" ? "text" : "password";
+  });
 
-    const statusMessage = document.getElementById("statusMessage");
-    const resultList = document.getElementById("resultList");
+  document.querySelectorAll(".mode").forEach(button => {
+    button.addEventListener("click", () => {
+      mode = button.dataset.mode;
+      document.querySelectorAll(".mode").forEach(item => {
+        item.classList.toggle("active", item === button);
+      });
+    });
+  });
 
-    const totalCount = document.getElementById("totalCount");
-    const acceptedCount = document.getElementById("acceptedCount");
-    const failedCount = document.getElementById("failedCount");
-    const unknownCount = document.getElementById("unknownCount");
+  function getRecipients() {
+    return [...new Set(
+      $("recipients").value
+        .split(/[\n,;\t]+/)
+        .map(value => value.trim())
+        .filter(Boolean)
+    )];
+  }
 
-    const MAX_RECIPIENTS = 25;
-    const BATCH_SIZE = 8;
+  function updateFound() {
+    $("foundBadge").textContent = `${getRecipients().length} found`;
+  }
 
-    let stopRequested = false;
-    let sending = false;
+  $("recipients").addEventListener("input", updateFound);
 
-    function setStatus(message, type = "") {
-        statusMessage.textContent = message;
-        statusMessage.className = "status-message " + type;
+  function showResult(item) {
+    const row = document.createElement("div");
+    row.className = `result-row ${item.status}`;
+    row.textContent =
+      `${item.status.toUpperCase()} — ${item.email}: ${item.detail}`;
+    $("results").prepend(row);
+  }
+
+  $("stopBtn").addEventListener("click", () => {
+    stopped = true;
+    $("status").textContent =
+      "Stop requested. The current SMTP request may still finish.";
+    $("stopBtn").disabled = true;
+  });
+
+  $("sendBtn").addEventListener("click", async () => {
+    if (busy) return;
+
+    const recipients = getRecipients();
+    const senderEmail = $("senderEmail").value.trim();
+    const appPassword = $("appPassword").value.trim();
+    const senderName = $("senderName").value.trim();
+    const subject = $("subject").value.trim();
+    const body = $("messageBody").value.trim();
+
+    if (!senderEmail || !appPassword || !subject || !body || !recipients.length) {
+      $("status").textContent =
+        "Fill in Gmail, App Password, recipients, subject, and message.";
+      return;
     }
 
-    function updateCounts(total, accepted, failed, unknown) {
-        totalCount.textContent = total;
-        acceptedCount.textContent = accepted;
-        failedCount.textContent = failed;
-        unknownCount.textContent = unknown;
+    if (recipients.length > 25) {
+      $("status").textContent = "Maximum 25 recipients per batch.";
+      return;
     }
 
-    function addResult(email, status, detail) {
-        const li = document.createElement("li");
-        const label = document.createElement("strong");
-
-        label.textContent = status.toUpperCase() + ": ";
-        li.appendChild(label);
-
-        const emailText = document.createTextNode(email + " — " + (detail || ""));
-        li.appendChild(emailText);
-
-        if (status === "sent" || status === "accepted") {
-            li.className = "success-text";
-        } else if (status === "unknown" || status === "uncertain") {
-            li.className = "warning-text";
-        } else {
-            li.className = "error-text";
-        }
-
-        resultList.appendChild(li);
+    if (!$("consent").checked) {
+      $("status").textContent = "Confirm recipient permission first.";
+      return;
     }
 
-    function getRecipients() {
-        const raw = document.getElementById("recipients").value;
+    busy = true;
+    stopped = false;
+    $("sendBtn").disabled = true;
+    $("stopBtn").disabled = false;
+    $("results").replaceChildren();
 
-        return [...new Set(
-            raw.split(/[\s,;]+/)
-                .map(email => email.trim().toLowerCase())
-                .filter(Boolean)
-        )];
-    }
+    let sent = 0;
+    let failed = 0;
+    let processed = 0;
 
-    function setSendingState(active) {
-        sending = active;
-        sendButton.disabled = active;
-        stopButton.disabled = !active;
-    }
+    $("total").textContent = recipients.length;
+    $("sent").textContent = "0";
+    $("failed").textContent = "0";
+    $("remaining").textContent = recipients.length;
+    $("progressBar").style.width = "0%";
+    $("status").textContent = "Sending…";
 
-    async function sendBatch(recipients) {
-        const payload = {
-            senderEmail: document.getElementById("senderEmail").value.trim(),
-            appPassword: document.getElementById("appPassword").value.trim(),
-            senderName: document.getElementById("senderName").value.trim(),
-            subject: document.getElementById("subject").value.trim(),
-            body: document.getElementById("body").value,
-            htmlMode: document.getElementById("htmlMode").checked,
-            consentConfirmed: document.getElementById("consentConfirmed").checked,
-            recipients: recipients
-        };
+    try {
+      for (let start = 0; start < recipients.length; start += 8) {
+        if (stopped) break;
+
+        const batch = recipients.slice(start, start + 8);
 
         const response = await fetch("/send-batch", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                "Accept": "application/json"
-            },
-            credentials: "same-origin",
-            body: JSON.stringify(payload)
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            recipients: batch,
+            senderEmail,
+            appPassword,
+            senderName,
+            subject,
+            body,
+            htmlMode: mode === "html",
+            consentConfirmed: $("consent").checked
+          })
         });
 
-        let data;
-
-        try {
-            data = await response.json();
-        } catch {
-            throw new Error("Server returned an invalid response. HTTP " + response.status);
-        }
-
-        if (response.status === 401) {
-            throw new Error("Your session has expired. Please sign in again.");
-        }
+        const data = await response.json();
 
         if (!response.ok) {
-            throw new Error(data.error || data.message || "Request failed. HTTP " + response.status);
+          throw new Error(data.error || "Sending request failed.");
         }
 
-        return data;
+        for (const item of data.results || []) {
+          showResult(item);
+          if (item.status === "sent") sent++;
+          else failed++;
+          processed++;
+        }
+
+        $("sent").textContent = sent;
+        $("failed").textContent = failed;
+        $("remaining").textContent = recipients.length - processed;
+        $("progressBar").style.width =
+          `${Math.round(processed / recipients.length * 100)}%`;
+        $("status").textContent =
+          `Processed ${processed} of ${recipients.length}`;
+      }
+
+      $("status").textContent = stopped
+        ? `Stopped. SMTP accepted: ${sent}; failed: ${failed}.`
+        : `Finished. SMTP accepted: ${sent}; failed: ${failed}.`;
+
+    } catch (error) {
+      $("status").textContent = `Error: ${error.message}`;
+
+    } finally {
+      busy = false;
+      $("sendBtn").disabled = false;
+      $("stopBtn").disabled = true;
     }
-
-    form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-
-        if (sending) return;
-
-        const recipients = getRecipients();
-
-        if (recipients.length === 0) {
-            setStatus("Please enter at least one recipient email address.", "error-text");
-            return;
-        }
-
-        if (recipients.length > MAX_RECIPIENTS) {
-            setStatus("Maximum " + MAX_RECIPIENTS + " recipients are allowed.", "error-text");
-            return;
-        }
-
-        if (!document.getElementById("consentConfirmed").checked) {
-            setStatus("Please confirm that recipients have opted in.", "error-text");
-            return;
-        }
-
-        if (!form.reportValidity()) {
-            return;
-        }
-
-        stopRequested = false;
-        resultList.replaceChildren();
-        updateCounts(recipients.length, 0, 0, 0);
-        setSendingState(true);
-        setStatus("Sending started...");
-
-        let accepted = 0;
-        let failed = 0;
-        let unknown = 0;
-        let processed = 0;
-
-        try {
-            for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
-                if (stopRequested) break;
-
-                const batch = recipients.slice(i, i + BATCH_SIZE);
-
-                setStatus(
-                    "Processing recipients " +
-                    (i + 1) + " to " +
-                    (i + batch.length) + " of " +
-                    recipients.length + "..."
-                );
-
-                const data = await sendBatch(batch);
-
-                const results = Array.isArray(data.results) ? data.results : [];
-
-                for (const result of results) {
-                    const status = String(result.status || "failed").toLowerCase();
-                    const email = result.email || "Unknown recipient";
-                    const detail = result.detail || "";
-
-                    if (status === "sent" || status === "accepted") {
-                        accepted++;
-                    } else if (status === "unknown" || status === "uncertain") {
-                        unknown++;
-                    } else {
-                        failed++;
-                    }
-
-                    processed++;
-                    addResult(email, status, detail);
-                }
-
-                updateCounts(recipients.length, accepted, failed, unknown);
-
-                if (results.length !== batch.length) {
-                    const missing = batch.length - results.length;
-
-                    if (missing > 0) {
-                        failed += missing;
-                        processed += missing;
-
-                        addResult(
-                            "Unreported recipients",
-                            "failed",
-                            missing + " result(s) were not returned by the server."
-                        );
-
-                        updateCounts(recipients.length, accepted, failed, unknown);
-                    }
-                }
-            }
-
-            if (stopRequested) {
-                setStatus(
-                    "Sending stopped. Processed: " + processed +
-                    " of " + recipients.length + ".",
-                    "warning-text"
-                );
-            } else {
-                setStatus(
-                    "Sending process completed. Accepted: " +
-                    accepted + ", Failed: " + failed +
-                    ", Unknown: " + unknown + ".",
-                    "success-text"
-                );
-            }
-
-        } catch (error) {
-            setStatus(
-                "Error: " + (error.message || "An unexpected error occurred.") +
-                "\nDo not automatically resend recipients whose result is uncertain.",
-                "error-text"
-            );
-        } finally {
-            setSendingState(false);
-        }
-    });
-
-    stopButton.addEventListener("click", () => {
-        if (!sending) return;
-
-        stopRequested = true;
-        stopButton.disabled = true;
-
-        setStatus(
-            "Stop requested. The current batch may finish before sending stops.",
-            "warning-text"
-        );
-    });
-
+  });
 })();
 </script>
-
 </body>
 </html>
