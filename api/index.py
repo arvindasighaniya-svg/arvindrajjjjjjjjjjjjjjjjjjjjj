@@ -96,7 +96,7 @@ MAX_BODY_LENGTH = 100000
 
 # Minimum delay between messages in one batch.
 # This is for responsible sending, not spam-filter evasion.
-SEND_DELAY_SECONDS = 2
+SEND_DELAY_SECONDS = 0.30
 
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
