@@ -58,10 +58,10 @@ logger = logging.getLogger(__name__)
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SMTP_TIMEOUT = 10
+SMTP_TIMEOUT = 8
 
 MAX_RECIPIENTS = 25
-MAX_WORKERS = 6
+MAX_WORKERS = 8
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100000
 
@@ -496,7 +496,7 @@ def validate_batch(data):
 
 
 # --------------------------------------------------
-# SEQUENTIAL SENDING ENGINE
+# BATCH SENDING ENGINE
 # --------------------------------------------------
 
 def process_batch(data):
