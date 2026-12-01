@@ -246,7 +246,7 @@ input:disabled { background: #f5f7fb; color: var(--muted); }
   font-size: 11px;
   overflow-wrap: anywhere;
 }
-.result-row.sent { color: #087e58; }
+.result-row.sent, .result-row.accepted { color: #087e58; }
 .result-row.failed { color: #c72d38; }
 
 .login-page { display: grid; place-items: center; padding: 20px; }
