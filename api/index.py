@@ -7,7 +7,6 @@ import logging
 import unicodedata
 
 from concurrent.futures import ThreadPoolExecutor
-
 from pathlib import Path
 from html import unescape
 from email.message import EmailMessage
@@ -59,9 +58,10 @@ logger = logging.getLogger(__name__)
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SMTP_TIMEOUT = 20
+SMTP_TIMEOUT = 15
 
 MAX_RECIPIENTS = 25
+MAX_WORKERS = 3
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100000
 
@@ -225,20 +225,23 @@ def build_email(
         recipient,
     )
 
-    message["Subject"] = clean_header(subject)
+    clean_subject = clean_header(subject)
+    clean_sender_name = clean_header(sender_name)[:100]
 
-    sender_name = clean_header(sender_name)[:100]
+    message["Subject"] = clean_subject
 
     message["From"] = (
-        formataddr((sender_name, sender_email))
-        if sender_name
+        formataddr((clean_sender_name, sender_email))
+        if clean_sender_name
         else sender_email
     )
 
     message["To"] = recipient
     message["Reply-To"] = sender_email
-    message["Date"] = formatdate(localtime=True)
-    message["Message-ID"] = make_msgid()
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid(
+        domain=sender_email.rsplit("@", 1)[1]
+    )
 
     if html_mode:
         plain_text = html_to_plain_text(personalized_body)
@@ -254,8 +257,13 @@ def build_email(
             charset="utf-8",
         )
     else:
+        clean_plain = (
+            html_to_plain_text(personalized_body)
+            if "<" in personalized_body and ">" in personalized_body
+            else personalized_body
+        )
         message.set_content(
-            personalized_body,
+            clean_plain,
             charset="utf-8",
         )
 
@@ -282,10 +290,7 @@ def create_smtp_connection(sender_email, app_password):
         return smtp
 
     except Exception:
-        try:
-            smtp.close()
-        except Exception:
-            pass
+        close_smtp(smtp)
         raise
 
 
@@ -508,9 +513,7 @@ def process_batch(data):
     html_mode = validated["html_mode"]
     recipients = validated["recipients"]
 
-    # A small, bounded worker pool reduces sequential waiting without
-    # opening one SMTP connection for every recipient.
-    worker_count = min(3, len(recipients))
+    worker_count = min(MAX_WORKERS, len(recipients))
     chunks = [recipients[index::worker_count] for index in range(worker_count)]
 
     def send_chunk(chunk):
@@ -519,9 +522,9 @@ def process_batch(data):
 
         try:
             smtp = create_smtp_connection(sender_email, app_password)
-        except Exception as exc:
+        except Exception:
             logger.exception("SMTP connection or authentication failed")
-            error_message = get_smtp_error(exc)
+            error_message = "Gmail authentication or SMTP connection failed."
             return [
                 {
                     "status": "failed",
@@ -559,10 +562,7 @@ def process_batch(data):
                         chunk_results.append({
                             "status": "sent",
                             "email": recipient,
-                            "detail": (
-                                "Accepted by Gmail SMTP. "
-                                "Inbox delivery is not confirmed."
-                            ),
+                            "detail": "Accepted by Gmail SMTP.",
                         })
 
                 except smtplib.SMTPRecipientsRefused as exc:
@@ -590,8 +590,6 @@ def process_batch(data):
                         "detail": get_smtp_error(exc),
                     })
 
-                    # A disconnect can leave delivery uncertain. Do not
-                    # retry automatically because that could send duplicates.
                     for remaining in chunk[index + 1:]:
                         chunk_results.append({
                             "status": "not_sent",
@@ -617,7 +615,6 @@ def process_batch(data):
         for result in group
     ]
 
-    # Keep the response in the same order as the submitted recipient list.
     result_by_email = {
         item["email"].lower(): item
         for item in all_results
@@ -650,6 +647,7 @@ def process_batch(data):
         "connection_error": failed > 0 or not_sent > 0,
         "results": results,
     }), 200
+
 
 # --------------------------------------------------
 # BATCH ENDPOINT
