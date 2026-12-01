@@ -1,3 +1,4 @@
+
 {
   "version": 2,
   "builds": [
@@ -9,7 +10,7 @@
   "routes": [
     {
       "src": "/(.*)",
-      "destination": "/api/index.py"
+      "dest": "/api/index.py"
     }
   ]
 }
