@@ -11,6 +11,7 @@ from pathlib import Path
 from html import unescape
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr, formatdate, make_msgid
+
 from flask import (
     Flask,
     jsonify,
@@ -76,7 +77,7 @@ def json_error(message, status=400):
 
 
 # --------------------------------------------------
-# CLEANING AND VALIDATION
+# EMAIL VALIDATION
 # --------------------------------------------------
 
 def clean_email(value):
@@ -350,7 +351,6 @@ def login():
         return render_template("login.html")
 
     supplied_password = request.form.get("password", "")
-
     configured_password = os.environ.get("LOGIN_PASSWORD", "")
 
     if not configured_password:
@@ -430,9 +430,7 @@ def validate_batch(data):
         return None, json_error("Enter your valid 16-character Google App Password.")
 
     if not subject or len(subject) > MAX_SUBJECT_LENGTH:
-        return None, json_error(
-            f"Subject must be between 1 and {MAX_SUBJECT_LENGTH} characters."
-        )
+        return None, json_error("Please enter a valid email subject.")
 
     if not body.strip() or len(body) > MAX_BODY_LENGTH:
         return None, json_error("Please enter a valid email message.")
@@ -512,13 +510,12 @@ def process_batch(data):
     connection_error = False
 
     try:
-        # One authenticated SMTP connection for this batch.
         smtp = create_smtp_connection(
             sender_email,
             app_password,
         )
 
-        # Send sequentially without artificial waiting.
+        # One connection, sequential sends, no artificial delay.
         for recipient in recipients:
             try:
                 message = build_email(
@@ -575,7 +572,6 @@ def process_batch(data):
                     "detail": get_smtp_error(exc),
                 })
 
-                # Do not reuse a connection after an unexpected failure.
                 connection_error = True
                 break
 
@@ -583,7 +579,6 @@ def process_batch(data):
         logger.exception("SMTP connection or authentication failed")
 
         connection_error = True
-
         error_message = get_smtp_error(exc)
 
         results.extend([
@@ -598,7 +593,6 @@ def process_batch(data):
     finally:
         close_smtp(smtp)
 
-    # Mark recipients that were never attempted.
     attempted = len(results)
 
     if attempted < len(recipients):
@@ -648,8 +642,7 @@ def send_batch():
             401,
         )
 
-    data = request.get_json(silent=True)
-    return process_batch(data)
+    return process_batch(request.get_json(silent=True))
 
 
 # --------------------------------------------------
