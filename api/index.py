@@ -1,4 +1,3 @@
-
 import os
 import re
 import hmac
@@ -6,6 +5,8 @@ import ssl
 import smtplib
 import logging
 import unicodedata
+
+from concurrent.futures import ThreadPoolExecutor
 
 from pathlib import Path
 from html import unescape
@@ -507,122 +508,138 @@ def process_batch(data):
     html_mode = validated["html_mode"]
     recipients = validated["recipients"]
 
-    results = []
-    smtp = None
-    connection_error = False
+    # A small, bounded worker pool reduces sequential waiting without
+    # opening one SMTP connection for every recipient.
+    worker_count = min(3, len(recipients))
+    chunks = [recipients[index::worker_count] for index in range(worker_count)]
 
-    try:
-        # One authenticated SMTP connection for this batch.
-        smtp = create_smtp_connection(
-            sender_email,
-            app_password,
-        )
+    def send_chunk(chunk):
+        chunk_results = []
+        smtp = None
 
-        # Send sequentially without artificial waiting.
-        for recipient in recipients:
-            try:
-                message = build_email(
-                    sender_email=sender_email,
-                    sender_name=sender_name,
-                    recipient=recipient,
-                    subject=subject,
-                    body=body,
-                    html_mode=html_mode,
-                )
+        try:
+            smtp = create_smtp_connection(sender_email, app_password)
+        except Exception as exc:
+            logger.exception("SMTP connection or authentication failed")
+            error_message = get_smtp_error(exc)
+            return [
+                {
+                    "status": "failed",
+                    "email": recipient,
+                    "detail": error_message,
+                }
+                for recipient in chunk
+            ]
 
-                refused = smtp.send_message(
-                    message,
-                    from_addr=sender_email,
-                    to_addrs=[recipient],
-                )
+        try:
+            for index, recipient in enumerate(chunk):
+                try:
+                    message = build_email(
+                        sender_email=sender_email,
+                        sender_name=sender_name,
+                        recipient=recipient,
+                        subject=subject,
+                        body=body,
+                        html_mode=html_mode,
+                    )
 
-                if refused:
-                    results.append({
+                    refused = smtp.send_message(
+                        message,
+                        from_addr=sender_email,
+                        to_addrs=[recipient],
+                    )
+
+                    if refused:
+                        chunk_results.append({
+                            "status": "failed",
+                            "email": recipient,
+                            "detail": "Gmail refused this recipient.",
+                        })
+                    else:
+                        chunk_results.append({
+                            "status": "sent",
+                            "email": recipient,
+                            "detail": (
+                                "Accepted by Gmail SMTP. "
+                                "Inbox delivery is not confirmed."
+                            ),
+                        })
+
+                except smtplib.SMTPRecipientsRefused as exc:
+                    chunk_results.append({
                         "status": "failed",
                         "email": recipient,
-                        "detail": "Gmail refused this recipient.",
+                        "detail": get_smtp_error(exc),
                     })
-                else:
-                    results.append({
-                        "status": "sent",
+
+                except smtplib.SMTPDataError as exc:
+                    chunk_results.append({
+                        "status": "failed",
                         "email": recipient,
-                        "detail": "Accepted by Gmail SMTP. Inbox delivery is not confirmed.",
+                        "detail": get_smtp_error(exc),
                     })
 
-            except smtplib.SMTPRecipientsRefused as exc:
-                results.append({
-                    "status": "failed",
-                    "email": recipient,
-                    "detail": get_smtp_error(exc),
-                })
+                except Exception as exc:
+                    logger.exception(
+                        "Sending failed for recipient %s",
+                        recipient,
+                    )
+                    chunk_results.append({
+                        "status": "unknown",
+                        "email": recipient,
+                        "detail": get_smtp_error(exc),
+                    })
 
-            except smtplib.SMTPDataError as exc:
-                results.append({
-                    "status": "failed",
-                    "email": recipient,
-                    "detail": get_smtp_error(exc),
-                })
+                    # A disconnect can leave delivery uncertain. Do not
+                    # retry automatically because that could send duplicates.
+                    for remaining in chunk[index + 1:]:
+                        chunk_results.append({
+                            "status": "not_sent",
+                            "email": remaining,
+                            "detail": (
+                                "Not attempted because the SMTP connection "
+                                "failed; delivery status of the previous "
+                                "message may be uncertain."
+                            ),
+                        })
+                    break
+        finally:
+            close_smtp(smtp)
 
-            except Exception as exc:
-                logger.exception(
-                    "Sending failed for recipient %s",
-                    recipient,
-                )
+        return chunk_results
 
-                results.append({
-                    "status": "unknown",
-                    "email": recipient,
-                    "detail": get_smtp_error(exc),
-                })
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        chunk_results = list(executor.map(send_chunk, chunks))
 
-                # Do not reuse a connection after an unexpected failure.
-                connection_error = True
-                break
+    all_results = [
+        result
+        for group in chunk_results
+        for result in group
+    ]
 
-    except Exception as exc:
-        logger.exception("SMTP connection or authentication failed")
-
-        connection_error = True
-
-        error_message = get_smtp_error(exc)
-
-        results.extend([
+    # Keep the response in the same order as the submitted recipient list.
+    result_by_email = {
+        item["email"].lower(): item
+        for item in all_results
+    }
+    results = [
+        result_by_email.get(
+            recipient.lower(),
             {
-                "status": "failed",
-                "email": recipient,
-                "detail": error_message,
-            }
-            for recipient in recipients
-        ])
-
-    finally:
-        close_smtp(smtp)
-
-    # Mark recipients that were never attempted.
-    attempted = len(results)
-
-    if attempted < len(recipients):
-        for recipient in recipients[attempted:]:
-            results.append({
                 "status": "not_sent",
                 "email": recipient,
-                "detail": "Not attempted because the SMTP connection failed.",
-            })
+                "detail": "No result was returned for this recipient.",
+            },
+        )
+        for recipient in recipients
+    ]
 
-    accepted = sum(
-        item["status"] == "sent"
-        for item in results
-    )
-
+    accepted = sum(item["status"] == "sent" for item in results)
     failed = sum(
         item["status"] in ("failed", "unknown")
         for item in results
     )
-
-    not_sent = sum(
-        item["status"] == "not_sent"
-        for item in results
-    )
+    not_sent = sum(item["status"] == "not_sent" for item in results)
 
     return jsonify({
         "success": failed == 0 and not_sent == 0,
@@ -630,10 +647,9 @@ def process_batch(data):
         "accepted": accepted,
         "failed": failed,
         "not_sent": not_sent,
-        "connection_error": connection_error,
+        "connection_error": failed > 0 or not_sent > 0,
         "results": results,
     }), 200
-
 
 # --------------------------------------------------
 # BATCH ENDPOINT
