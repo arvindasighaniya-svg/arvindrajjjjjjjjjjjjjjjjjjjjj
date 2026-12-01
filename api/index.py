@@ -12,7 +12,7 @@ import logging
 from pathlib import Path
 from html import unescape
 from email.message import EmailMessage
-from email.utils import formataddr, formatdate, make_msgid
+from email.utils import formataddr, formatdate, make_msgid 
 
 from flask import (
     Flask,
