@@ -1,4 +1,3 @@
-
 import os
 import re
 import hmac
@@ -10,7 +9,7 @@ import unicodedata
 from pathlib import Path
 from html import unescape
 from email.message import EmailMessage
-from email.utils import formataddr, parseaddr, formatdate
+from email.utils import formataddr, parseaddr, formatdate, make_msgid
 
 from flask import (
     Flask,
@@ -59,7 +58,7 @@ logger = logging.getLogger(__name__)
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SMTP_TIMEOUT = 20
+SMTP_TIMEOUT = 10
 
 MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 998
@@ -218,19 +217,23 @@ def build_email(
         recipient,
     )
 
-    message["Subject"] = clean_header(subject)
+    clean_subject = clean_header(subject)
+    clean_sender_name = clean_header(sender_name)[:100]
 
-    sender_name = clean_header(sender_name)[:100]
+    message["Subject"] = clean_subject
 
     message["From"] = (
-        formataddr((sender_name, sender_email))
-        if sender_name
+        formataddr((clean_sender_name, sender_email))
+        if clean_sender_name
         else sender_email
     )
 
     message["To"] = recipient
     message["Reply-To"] = sender_email
-    message["Date"] = formatdate(localtime=True)
+    message["Date"] = formatdate(localtime=False)
+    message["Message-ID"] = make_msgid(
+        domain=sender_email.rsplit("@", 1)[1]
+    )
 
     if html_mode:
         plain_text = html_to_plain_text(
@@ -248,8 +251,13 @@ def build_email(
             charset="utf-8",
         )
     else:
+        clean_plain = (
+            html_to_plain_text(personalized_body)
+            if "<" in personalized_body and ">" in personalized_body
+            else personalized_body
+        )
         message.set_content(
-            personalized_body,
+            clean_plain,
             charset="utf-8",
         )
 
@@ -276,10 +284,7 @@ def create_smtp_connection(sender_email, app_password):
         return smtp
 
     except Exception:
-        try:
-            smtp.close()
-        except Exception:
-            pass
+        close_smtp(smtp)
         raise
 
 
@@ -507,7 +512,7 @@ def send_batch():
             app_password,
         )
 
-        for index, recipient in enumerate(recipients):
+        for recipient in recipients:
 
             try:
                 message = build_email(
@@ -564,11 +569,9 @@ def send_batch():
                     "detail": get_smtp_error(exc),
                 })
 
-                # A broken connection must not be reused.
                 connection_error = exc
                 break
 
-        # Mark remaining recipients as not attempted.
         completed = len(results)
 
         if completed < len(recipients):
@@ -649,15 +652,13 @@ def send_one():
 
     data["recipients"] = [data.get("recipient", "")]
 
-    # Reuse the same validation and sending logic.
     with app.test_request_context(
         "/send-batch",
         method="POST",
         json=data,
     ):
         session.update({"logged_in": True})
-        response = send_batch()
-        return response
+        return send_batch()
 
 
 # --------------------------------------------------
