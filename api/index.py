@@ -9,11 +9,10 @@ import random
 import unicodedata
 import logging
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from html import unescape
 from email.message import EmailMessage
-from email.utils import formataddr, parseaddr, formatdate, make_msgid
+from email.utils import formataddr, formatdate, make_msgid
 
 from flask import (
     Flask,
@@ -54,6 +53,11 @@ app.config.update(
     MAX_CONTENT_LENGTH=1024 * 1024,
 )
 
+
+# --------------------------------------------------
+# LOGGING
+# --------------------------------------------------
+
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -67,10 +71,13 @@ SMTP_PORT = 465
 SMTP_TIMEOUT = 12
 
 MAX_RECIPIENTS = 25
-MAX_WORKERS = 3
-MAX_RETRIES = 2
 
-RETRY_DELAY = 0.20
+# One SMTP worker: recipients are processed sequentially.
+MAX_WORKERS = 1
+
+MAX_RETRIES = 2
+RETRY_DELAY = 1.0
+
 MAX_SUBJECT_LENGTH = 998
 MAX_BODY_LENGTH = 100000
 
@@ -163,7 +170,6 @@ def recipient_address(item):
 
 def expand_spintax(text):
     pattern = re.compile(r"\{([^{}]+)\}")
-
     steps = 0
 
     while pattern.search(text) and steps < 50:
@@ -272,9 +278,6 @@ def build_email(
     message["Reply-To"] = sender_email
     message["Date"] = formatdate(localtime=True)
 
-    # Let Python generate a valid unique Message-ID.
-    # Do not manually imitate Gmail's Message-ID domain.
-
     if html_mode:
         plain_text = html_to_plain_text(
             personalized_body
@@ -312,10 +315,7 @@ def build_email(
 # SMTP CONNECTION
 # --------------------------------------------------
 
-def create_smtp_connection(
-    sender_email,
-    app_password,
-):
+def create_smtp_connection(sender_email, app_password):
     context = ssl.create_default_context()
 
     smtp = smtplib.SMTP_SSL(
@@ -331,7 +331,6 @@ def create_smtp_connection(
             sender_email,
             app_password,
         )
-
         return smtp
 
     except Exception:
@@ -343,7 +342,6 @@ def close_smtp(smtp):
     if smtp is not None:
         try:
             smtp.quit()
-
         except Exception:
             try:
                 smtp.close()
@@ -371,7 +369,7 @@ def get_smtp_error(exc):
         if code == 421:
             return "Gmail temporarily unavailable. Try again later."
 
-        if code == 450 or code == 451 or code == 452:
+        if code in (450, 451, 452):
             return "Temporary Gmail delivery or rate-limit error."
 
         return f"Gmail rejected the message. SMTP code: {code}"
@@ -508,12 +506,11 @@ def login():
 @app.route("/logout", methods=["GET", "POST"])
 def logout():
     session.clear()
-
     return redirect(url_for("login"))
 
 
 # --------------------------------------------------
-# BATCH EMAIL SENDER
+# SEQUENTIAL BATCH EMAIL SENDER
 # --------------------------------------------------
 
 @app.post("/send-batch")
@@ -676,211 +673,129 @@ def send_batch():
         )
 
     # ----------------------------------------------
-    # WORKER SETTINGS
-    # ----------------------------------------------
-
-    worker_count = min(
-        MAX_WORKERS,
-        len(recipients),
-    )
-
-    recipient_groups = [
-        recipients[index::worker_count]
-        for index in range(worker_count)
-    ]
-
-    # ----------------------------------------------
-    # SEND RECIPIENT GROUP
-    # ----------------------------------------------
-
-    def send_recipient_group(group):
-
-        group_results = []
-        smtp = None
-
-        try:
-            smtp = create_smtp_connection(
-                sender_email,
-                app_password,
-            )
-
-            for recipient in group:
-
-                attempts = 0
-                sent = False
-                last_error = "Unknown SMTP error"
-
-                while attempts < MAX_RETRIES and not sent:
-
-                    attempts += 1
-
-                    try:
-                        if smtp is None:
-                            smtp = create_smtp_connection(
-                                sender_email,
-                                app_password,
-                            )
-
-                        result = send_single_email(
-                            smtp=smtp,
-                            sender_email=sender_email,
-                            sender_name=sender_name,
-                            subject=subject,
-                            body=body,
-                            html_mode=html_mode,
-                            recipient=recipient,
-                        )
-
-                        if result["status"] == "sent":
-
-                            group_results.append(result)
-                            sent = True
-
-                        else:
-
-                            last_error = result["detail"]
-                            break
-
-                    except smtplib.SMTPAuthenticationError as exc:
-
-                        last_error = get_smtp_error(exc)
-
-                        close_smtp(smtp)
-                        smtp = None
-
-                        # Authentication errors should not be retried.
-                        break
-
-                    except smtplib.SMTPRecipientsRefused as exc:
-
-                        last_error = get_smtp_error(exc)
-                        break
-
-                    except Exception as exc:
-
-                        last_error = get_smtp_error(exc)
-
-                        temporary = is_temporary_error(exc)
-
-                        close_smtp(smtp)
-                        smtp = None
-
-                        if (
-                            temporary
-                            and attempts < MAX_RETRIES
-                        ):
-                            time.sleep(
-                                RETRY_DELAY * attempts
-                            )
-                        else:
-                            break
-
-                if not sent:
-
-                    group_results.append(
-                        {
-                            "status": "failed",
-                            "email": recipient,
-                            "detail": last_error,
-                        }
-                    )
-
-        except smtplib.SMTPAuthenticationError as exc:
-
-            error_message = get_smtp_error(exc)
-
-            group_results.extend(
-                {
-                    "status": "failed",
-                    "email": recipient,
-                    "detail": error_message,
-                }
-                for recipient in group
-            )
-
-        except Exception as exc:
-
-            error_message = get_smtp_error(exc)
-
-            logger.exception(
-                "SMTP group connection failed"
-            )
-
-            group_results.extend(
-                {
-                    "status": "failed",
-                    "email": recipient,
-                    "detail": error_message,
-                }
-                for recipient in group
-            )
-
-        finally:
-            close_smtp(smtp)
-
-        return group_results
-
-    # ----------------------------------------------
-    # EXECUTE BATCH
+    # SEQUENTIAL SMTP PROCESSING
     # ----------------------------------------------
 
     results = []
+    smtp = None
 
     try:
 
-        with ThreadPoolExecutor(
-            max_workers=worker_count
-        ) as executor:
+        # Open one SMTP connection for the whole batch.
+        smtp = create_smtp_connection(
+            sender_email,
+            app_password,
+        )
 
-            futures = [
-                executor.submit(
-                    send_recipient_group,
-                    group,
-                )
-                for group in recipient_groups
-            ]
+        # Process recipient 1, then 2, then 3...
+        for recipient in recipients:
 
-            for future in as_completed(futures):
+            attempts = 0
+            sent = False
+            last_error = "Unknown SMTP error"
+
+            while attempts < MAX_RETRIES and not sent:
+
+                attempts += 1
 
                 try:
-                    results.extend(
-                        future.result()
+
+                    if smtp is None:
+                        smtp = create_smtp_connection(
+                            sender_email,
+                            app_password,
+                        )
+
+                    result = send_single_email(
+                        smtp=smtp,
+                        sender_email=sender_email,
+                        sender_name=sender_name,
+                        subject=subject,
+                        body=body,
+                        html_mode=html_mode,
+                        recipient=recipient,
                     )
+
+                    if result["status"] == "sent":
+
+                        results.append(result)
+                        sent = True
+
+                    else:
+
+                        last_error = result["detail"]
+                        break
+
+                except smtplib.SMTPAuthenticationError as exc:
+
+                    last_error = get_smtp_error(exc)
+
+                    close_smtp(smtp)
+                    smtp = None
+                    break
+
+                except smtplib.SMTPRecipientsRefused as exc:
+
+                    last_error = get_smtp_error(exc)
+                    break
 
                 except Exception as exc:
 
-                    logger.exception(
-                        "Email worker execution failed"
-                    )
+                    last_error = get_smtp_error(exc)
 
-                    results.append(
-                        {
-                            "status": "failed",
-                            "email": "",
-                            "detail": (
-                                "Worker execution failed: "
-                                + str(exc)[:180]
-                            ),
-                        }
-                    )
+                    temporary = is_temporary_error(exc)
+
+                    close_smtp(smtp)
+                    smtp = None
+
+                    if (
+                        temporary
+                        and attempts < MAX_RETRIES
+                    ):
+                        time.sleep(
+                            RETRY_DELAY * attempts
+                        )
+                    else:
+                        break
+
+            if not sent:
+
+                results.append(
+                    {
+                        "status": "failed",
+                        "email": recipient,
+                        "detail": last_error,
+                    }
+                )
 
     except Exception as exc:
 
         logger.exception(
-            "Batch processing failed"
+            "Sequential SMTP batch failed"
         )
 
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "error": "Batch processing failed.",
-                    "detail": str(exc)[:200],
-                    "results": results,
-                }
-            ),
-            502,
-        )
+        processed = {
+            item.get("email")
+            for item in results
+        }
+
+        error_message = get_smtp_error(exc)
+
+        # Report remaining recipients as failed.
+        for recipient in recipients:
+
+            if recipient not in processed:
+
+                results.append(
+                    {
+                        "status": "failed",
+                        "email": recipient,
+                        "detail": error_message,
+                    }
+                )
+
+    finally:
+        close_smtp(smtp)
 
     # ----------------------------------------------
     # PRESERVE RECIPIENT ORDER
