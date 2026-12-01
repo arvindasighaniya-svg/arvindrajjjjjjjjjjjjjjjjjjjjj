@@ -1,3 +1,4 @@
+
 import os
 import re
 import hmac
@@ -10,7 +11,6 @@ from pathlib import Path
 from html import unescape
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr, formatdate, make_msgid
-
 from flask import (
     Flask,
     jsonify,
@@ -58,10 +58,10 @@ logger = logging.getLogger(__name__)
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SMTP_TIMEOUT = 10
+SMTP_TIMEOUT = 20
 
 MAX_RECIPIENTS = 25
-MAX_SUBJECT_LENGTH = 998
+MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100000
 
 # --------------------------------------------------
@@ -144,7 +144,8 @@ def get_recipient(value):
         return clean_email(value)
 
     if isinstance(value, dict):
-        return clean_email(str(value.get("email", "")))
+        email = value.get("email", "")
+        return clean_email(email) if isinstance(email, str) else ""
 
     return ""
 
@@ -154,6 +155,12 @@ def get_recipient(value):
 # --------------------------------------------------
 
 def html_to_plain_text(content):
+    content = re.sub(
+        r"(?is)<(script|style).*?>.*?</\1>",
+        "",
+        content,
+    )
+
     content = re.sub(
         r"(?i)<br\s*/?>",
         "\n",
@@ -217,28 +224,23 @@ def build_email(
         recipient,
     )
 
-    clean_subject = clean_header(subject)
-    clean_sender_name = clean_header(sender_name)[:100]
+    message["Subject"] = clean_header(subject)
 
-    message["Subject"] = clean_subject
+    sender_name = clean_header(sender_name)[:100]
 
     message["From"] = (
-        formataddr((clean_sender_name, sender_email))
-        if clean_sender_name
+        formataddr((sender_name, sender_email))
+        if sender_name
         else sender_email
     )
 
     message["To"] = recipient
     message["Reply-To"] = sender_email
-    message["Date"] = formatdate(localtime=False)
-    message["Message-ID"] = make_msgid(
-        domain=sender_email.rsplit("@", 1)[1]
-    )
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid()
 
     if html_mode:
-        plain_text = html_to_plain_text(
-            personalized_body
-        )
+        plain_text = html_to_plain_text(personalized_body)
 
         message.set_content(
             plain_text or "Please view this email in an HTML-compatible email client.",
@@ -251,13 +253,8 @@ def build_email(
             charset="utf-8",
         )
     else:
-        clean_plain = (
-            html_to_plain_text(personalized_body)
-            if "<" in personalized_body and ">" in personalized_body
-            else personalized_body
-        )
         message.set_content(
-            clean_plain,
+            personalized_body,
             charset="utf-8",
         )
 
@@ -284,7 +281,10 @@ def create_smtp_connection(sender_email, app_password):
         return smtp
 
     except Exception:
-        close_smtp(smtp)
+        try:
+            smtp.close()
+        except Exception:
+            pass
         raise
 
 
@@ -326,7 +326,7 @@ def get_smtp_error(exc):
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
         return "SMTP connection failed or timed out. Delivery status may be uncertain."
 
-    return str(exc)[:200]
+    return "Email sending failed. Check the server logs for details."
 
 
 # --------------------------------------------------
@@ -351,10 +351,7 @@ def login():
 
     supplied_password = request.form.get("password", "")
 
-    configured_password = os.environ.get(
-        "LOGIN_PASSWORD",
-        "",
-    )
+    configured_password = os.environ.get("LOGIN_PASSWORD", "")
 
     if not configured_password:
         return render_template(
@@ -389,23 +386,12 @@ def logout():
 
 
 # --------------------------------------------------
-# SEQUENTIAL BATCH SENDER
+# BATCH VALIDATION
 # --------------------------------------------------
 
-@app.post("/send-batch")
-@app.post("/api/send-batch")
-def send_batch():
-
-    if not session.get("logged_in"):
-        return json_error(
-            "Your session has expired. Please sign in again.",
-            401,
-        )
-
-    data = request.get_json(silent=True)
-
+def validate_batch(data):
     if not isinstance(data, dict):
-        return json_error("A valid JSON request is required.")
+        return None, json_error("A valid JSON request is required.")
 
     sender_email = clean_email(
         str(data.get("senderEmail") or "").lower()
@@ -425,44 +411,44 @@ def send_batch():
         str(data.get("subject") or "")
     )
 
-    body = str(data.get("body") or "")
+    body = data.get("body") or ""
+
+    if not isinstance(body, str):
+        return None, json_error("Email message must be text.")
 
     html_mode = data.get("htmlMode", False) is True
-
     consent = data.get("consentConfirmed", False) is True
-
     raw_recipients = data.get("recipients", [])
-
-    # ----------------------------------------------
-    # VALIDATION
-    # ----------------------------------------------
 
     if (
         not sender_email.endswith("@gmail.com")
         or not valid_email(sender_email)
     ):
-        return json_error("Please enter a valid Gmail sender address.")
+        return None, json_error("Please enter a valid Gmail sender address.")
 
     if len(app_password) != 16:
-        return json_error("Enter your valid 16-character Google App Password.")
+        return None, json_error("Enter your valid 16-character Google App Password.")
 
     if not subject or len(subject) > MAX_SUBJECT_LENGTH:
-        return json_error("Please enter a valid email subject.")
+        return None, json_error(
+            f"Subject must be between 1 and {MAX_SUBJECT_LENGTH} characters."
+        )
 
     if not body.strip() or len(body) > MAX_BODY_LENGTH:
-        return json_error("Please enter a valid email message.")
+        return None, json_error("Please enter a valid email message.")
 
     if not consent:
-        return json_error(
+        return None, json_error(
             "Please confirm that recipients have consented to receive emails."
         )
 
     if not isinstance(raw_recipients, list):
-        return json_error("Recipients must be a list.")
+        return None, json_error("Recipients must be a list.")
 
-    # ----------------------------------------------
-    # RECIPIENT VALIDATION
-    # ----------------------------------------------
+    if len(raw_recipients) > MAX_RECIPIENTS:
+        return None, json_error(
+            f"Maximum {MAX_RECIPIENTS} recipients allowed."
+        )
 
     recipients = []
     seen = set()
@@ -473,6 +459,11 @@ def send_batch():
         if not address:
             continue
 
+        if not valid_email(address):
+            return None, json_error(
+                f"Invalid email address: {address[:100]}"
+            )
+
         key = address.lower()
 
         if key not in seen:
@@ -480,40 +471,55 @@ def send_batch():
             recipients.append(address)
 
     if not recipients:
-        return json_error("No valid recipients were provided.")
+        return None, json_error("No valid recipients were provided.")
 
     if len(recipients) > MAX_RECIPIENTS:
-        return json_error(
-            f"Maximum {MAX_RECIPIENTS} recipients allowed."
+        return None, json_error(
+            f"Maximum {MAX_RECIPIENTS} unique recipients allowed."
         )
 
-    invalid = [
-        address for address in recipients
-        if not valid_email(address)
-    ]
+    return {
+        "sender_email": sender_email,
+        "app_password": app_password,
+        "sender_name": sender_name,
+        "subject": subject,
+        "body": body,
+        "html_mode": html_mode,
+        "recipients": recipients,
+    }, None
 
-    if invalid:
-        return json_error(
-            "Invalid email addresses: "
-            + ", ".join(invalid[:5])
-        )
 
-    # ----------------------------------------------
-    # SEND USING ONE SMTP CONNECTION
-    # ----------------------------------------------
+# --------------------------------------------------
+# SEQUENTIAL SENDING ENGINE
+# --------------------------------------------------
+
+def process_batch(data):
+    validated, error_response = validate_batch(data)
+
+    if error_response:
+        return error_response
+
+    sender_email = validated["sender_email"]
+    app_password = validated["app_password"]
+    sender_name = validated["sender_name"]
+    subject = validated["subject"]
+    body = validated["body"]
+    html_mode = validated["html_mode"]
+    recipients = validated["recipients"]
 
     results = []
     smtp = None
-    connection_error = None
+    connection_error = False
 
     try:
+        # One authenticated SMTP connection for this batch.
         smtp = create_smtp_connection(
             sender_email,
             app_password,
         )
 
+        # Send sequentially without artificial waiting.
         for recipient in recipients:
-
             try:
                 message = build_email(
                     sender_email=sender_email,
@@ -559,7 +565,7 @@ def send_batch():
 
             except Exception as exc:
                 logger.exception(
-                    "SMTP failed for recipient %s",
+                    "Sending failed for recipient %s",
                     recipient,
                 )
 
@@ -569,41 +575,39 @@ def send_batch():
                     "detail": get_smtp_error(exc),
                 })
 
-                connection_error = exc
+                # Do not reuse a connection after an unexpected failure.
+                connection_error = True
                 break
-
-        completed = len(results)
-
-        if completed < len(recipients):
-            for recipient in recipients[completed:]:
-                results.append({
-                    "status": "not_sent",
-                    "email": recipient,
-                    "detail": "Not attempted because the SMTP connection failed.",
-                })
 
     except Exception as exc:
         logger.exception("SMTP connection or authentication failed")
 
-        connection_error = exc
+        connection_error = True
 
         error_message = get_smtp_error(exc)
 
-        results = [
+        results.extend([
             {
                 "status": "failed",
                 "email": recipient,
                 "detail": error_message,
             }
             for recipient in recipients
-        ]
+        ])
 
     finally:
         close_smtp(smtp)
 
-    # ----------------------------------------------
-    # FINAL COUNTS
-    # ----------------------------------------------
+    # Mark recipients that were never attempted.
+    attempted = len(results)
+
+    if attempted < len(recipients):
+        for recipient in recipients[attempted:]:
+            results.append({
+                "status": "not_sent",
+                "email": recipient,
+                "detail": "Not attempted because the SMTP connection failed.",
+            })
 
     accepted = sum(
         item["status"] == "sent"
@@ -626,19 +630,35 @@ def send_batch():
         "accepted": accepted,
         "failed": failed,
         "not_sent": not_sent,
-        "connection_error": bool(connection_error),
+        "connection_error": connection_error,
         "results": results,
     }), 200
 
 
 # --------------------------------------------------
-# COMPATIBILITY ENDPOINT
+# BATCH ENDPOINT
+# --------------------------------------------------
+
+@app.post("/send-batch")
+@app.post("/api/send-batch")
+def send_batch():
+    if not session.get("logged_in"):
+        return json_error(
+            "Your session has expired. Please sign in again.",
+            401,
+        )
+
+    data = request.get_json(silent=True)
+    return process_batch(data)
+
+
+# --------------------------------------------------
+# SINGLE RECIPIENT ENDPOINT
 # --------------------------------------------------
 
 @app.post("/send-one")
 @app.post("/api/send-one")
 def send_one():
-
     if not session.get("logged_in"):
         return json_error(
             "Your session has expired. Please sign in again.",
@@ -650,15 +670,10 @@ def send_one():
     if not isinstance(data, dict):
         return json_error("A valid JSON request is required.")
 
+    data = dict(data)
     data["recipients"] = [data.get("recipient", "")]
 
-    with app.test_request_context(
-        "/send-batch",
-        method="POST",
-        json=data,
-    ):
-        session.update({"logged_in": True})
-        return send_batch()
+    return process_batch(data)
 
 
 # --------------------------------------------------
