@@ -72,9 +72,10 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
 
-# This endpoint intentionally accepts only small batches.
-# For 1,200 subscribers, use a provider with a background queue (e.g. Amazon SES).
-MAX_RECIPIENTS = 25
+# The dashboard submits one recipient per request so progress can update
+# after each individual result. The UI still allows a list of up to 25.
+# For larger opted-in lists, use a provider with a durable background queue.
+MAX_RECIPIENTS = 1
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
@@ -357,8 +358,7 @@ def send_batch():
         return json_error("Please provide at least one valid recipient.")
     if len(recipients) > MAX_RECIPIENTS:
         return json_error(
-            f"This endpoint accepts at most {MAX_RECIPIENTS} recipients per batch. "
-            "Use a mailing provider with a background queue for larger lists.",
+            "Send one recipient per request. The dashboard handles the list sequentially.",
             413,
         )
 
