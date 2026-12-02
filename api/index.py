@@ -43,8 +43,6 @@ LOGIN_PASSWORD_SECRET = os.environ.get("LOGIN_PASSWORD", "")
 if SESSION_SECRET:
     app.secret_key = SESSION_SECRET
 elif LOGIN_PASSWORD_SECRET:
-    # Stable fallback for deployments where SESSION_SECRET has not yet
-    # been added. Setting a separate random SESSION_SECRET is recommended.
     app.secret_key = hashlib.sha256(
         ("bulk-email-session:" + LOGIN_PASSWORD_SECRET).encode("utf-8")
     ).hexdigest()
@@ -72,15 +70,12 @@ logger = logging.getLogger(__name__)
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SMTP_TIMEOUT = 25
+SMTP_TIMEOUT = 10
 MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100000
-MAX_RETRIES = 2
-RETRY_DELAY_SECONDS = 2
-
-# Deliberately send sequentially through one SMTP connection. This is
-# gentler on Gmail than opening several parallel connections at once.
+MAX_RETRIES = 1
+RETRY_DELAY_SECONDS = 0.5
 
 
 # --------------------------------------------------
@@ -88,7 +83,7 @@ RETRY_DELAY_SECONDS = 2
 # --------------------------------------------------
 
 def json_error(message, status=400):
-    return jsonify({"error": message}), status
+    return jsonify({"success": False, "error": message}), status
 
 
 def clean_text(value, limit=None):
@@ -153,7 +148,9 @@ def recipient_address(item):
 
 def expand_spintax(value):
     pattern = re.compile(r"\{([^{}]+)\}")
-    while pattern.search(value):
+    steps = 0
+    while pattern.search(value) and steps < 50:
+        steps += 1
         value = pattern.sub(
             lambda match: random.choice(match.group(1).split("|")),
             value,
@@ -162,7 +159,8 @@ def expand_spintax(value):
 
 
 def html_to_plain_text(html_content):
-    text = re.sub(r"(?i)<br\s*/?>", "\n", html_content)
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", html_content)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
     text = re.sub(r"<[^>]+?>", "", text)
     text = unescape(text)
@@ -193,7 +191,7 @@ def build_email(sender_email, sender_name, recipient, subject, body, html_mode=F
     )
     message["To"] = recipient
     message["Reply-To"] = sender_email
-    message["Date"] = formatdate(localtime=True)
+    message["Date"] = formatdate(localtime=False)
     sender_domain = sender_email.rsplit("@", 1)[1]
     message["Message-ID"] = make_msgid(domain=sender_domain)
 
@@ -205,7 +203,12 @@ def build_email(sender_email, sender_name, recipient, subject, body, html_mode=F
         )
         message.add_alternative(personalized_body, subtype="html", charset="utf-8")
     else:
-        message.set_content(personalized_body, charset="utf-8")
+        clean_plain = (
+            html_to_plain_text(personalized_body)
+            if "<" in personalized_body and ">" in personalized_body
+            else personalized_body
+        )
+        message.set_content(clean_plain, charset="utf-8")
 
     return message
 
@@ -227,10 +230,7 @@ def create_smtp_connection(sender_email, app_password):
         smtp.login(sender_email, app_password)
         return smtp
     except Exception:
-        try:
-            smtp.close()
-        except Exception:
-            pass
+        close_smtp(smtp)
         raise
 
 
@@ -245,7 +245,7 @@ def close_smtp(smtp):
                 pass
 
 
-def send_one(smtp, sender_email, sender_name, subject, body, html_mode, recipient):
+def send_single_recipient(smtp, sender_email, sender_name, subject, body, html_mode, recipient):
     message = build_email(
         sender_email=sender_email,
         sender_name=sender_name,
@@ -324,15 +324,10 @@ def logout():
 
 
 # --------------------------------------------------
-# BATCH SENDING ROUTE
+# SENDING ROUTES (BATCH & ONE-BY-ONE)
 # --------------------------------------------------
 
-@app.post("/send-batch")
-def send_batch():
-    if session.get("logged_in") is not True:
-        return json_error("Your session has expired. Please sign in again.", 401)
-
-    data = request.get_json(silent=True)
+def _execute_batch(data):
     if not isinstance(data, dict):
         return json_error("A valid JSON request body is required.")
 
@@ -401,7 +396,7 @@ def send_batch():
             while True:
                 attempt += 1
                 try:
-                    result = send_one(
+                    result = send_single_recipient(
                         smtp=smtp,
                         sender_email=sender_email,
                         sender_name=sender_name,
@@ -419,7 +414,6 @@ def send_batch():
                         "email": recipient,
                         "detail": "Gmail authentication failed. Check the Google App Password and account settings.",
                     })
-                    # Authentication failure applies to the account; don't keep trying.
                     for remaining in recipients[len(results):]:
                         results.append({
                             "status": "failed",
@@ -439,8 +433,6 @@ def send_batch():
                 except smtplib.SMTPDataError as exc:
                     code = getattr(exc, "smtp_code", 0)
                     detail = f"Gmail SMTP rejected the message ({code}). {str(exc)[:140]}"
-                    # A 4xx DATA response means this message was rejected, so a
-                    # limited retry is safe. Permanent 5xx errors are not retried.
                     if 400 <= code < 500 and attempt < MAX_RETRIES:
                         close_smtp(smtp)
                         smtp = None
@@ -459,10 +451,7 @@ def send_batch():
                     })
                     break
 
-                except (smtplib.SMTPServerDisconnected, ConnectionError, TimeoutError, OSError) as exc:
-                    # If the connection drops during DATA, Gmail may already have
-                    # accepted the message. Never auto-retry an ambiguous send,
-                    # because that could deliver a duplicate.
+                except (smtplib.SMTPServerDisconnected, ConnectionError, TimeoutError, OSError):
                     results.append({
                         "status": "unknown",
                         "email": recipient,
@@ -512,38 +501,14 @@ def send_batch():
     return _batch_response(results, recipients)
 
 
-def _batch_response(results, recipients):
-    order = {email: index for index, email in enumerate(recipients)}
-    results.sort(key=lambda item: order.get(item.get("email"), len(recipients)))
+@app.post("/send-batch")
+def send_batch():
+    if session.get("logged_in") is not True:
+        return json_error("Your session has expired. Please sign in again.", 401)
 
-    accepted = sum(1 for item in results if item["status"] == "accepted")
-    failed = sum(1 for item in results if item["status"] == "failed")
-    unknown = sum(1 for item in results if item["status"] == "unknown")
-
-    return jsonify({
-        "success": failed == 0 and unknown == 0,
-        "total": len(recipients),
-        "accepted": accepted,
-        "failed": failed,
-        "unknown": unknown,
-        "results": results,
-        "message": "Accepted means Gmail SMTP accepted the message; it does not confirm Inbox delivery.",
-    }), 200
+    data = request.get_json(silent=True)
+    return _execute_batch(data)
 
 
-# --------------------------------------------------
-# ERROR HANDLERS / VERCEL ENTRY POINT
-# --------------------------------------------------
-
-@app.errorhandler(413)
-def request_too_large(error):
-    return json_error("Request is too large.", 413)
-
-
-@app.errorhandler(500)
-def internal_error(error):
-    logger.exception("Unhandled server error")
-    return json_error("An internal server error occurred.", 500)
-
-
-application = app
+@app.post("/send-one")
+@app.post("/api/send-one")
