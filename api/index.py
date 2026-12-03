@@ -72,16 +72,16 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
 
-# The dashboard submits one recipient per request so progress can update
-# after each individual result. The UI still allows a list of up to 25.
-# For larger opted-in lists, use a provider with a durable background queue.
-MAX_RECIPIENTS = 1
+# Accept up to 25 explicitly opted-in recipients in one request.
+# Messages are sent sequentially over one authenticated SMTP connection.
+# Gmail may throttle sending; no fixed delivery speed or Inbox placement is guaranteed.
+MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
-# One SMTP connection and one message at a time reduces connection pressure.
-# A send that disconnects after DATA is not retried automatically because
-# the provider may already have accepted it (avoids accidental duplicates).
+# One authenticated SMTP connection is reused for the whole request.
+# Messages are sent one at a time. A send interrupted after DATA is not retried
+# automatically because Gmail may already have accepted it (avoids duplicates).
 
 
 # --------------------------------------------------
@@ -358,7 +358,7 @@ def send_batch():
         return json_error("Please provide at least one valid recipient.")
     if len(recipients) > MAX_RECIPIENTS:
         return json_error(
-            "Send one recipient per request. The dashboard handles the list sequentially.",
+            f"A maximum of {MAX_RECIPIENTS} recipients is allowed per request.",
             413,
         )
 
