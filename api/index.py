@@ -1,6 +1,6 @@
 import os
 import re
-import hmac 
+import hmac
 import ssl
 import smtplib
 import time
@@ -71,6 +71,10 @@ app.config.update(
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 25
+
+# Minimum pause between successful messages to avoid aggressive bursts.
+# This is pacing, not a delivery-time or Inbox-placement guarantee.
+SEND_INTERVAL = 1.0
 
 # Accept up to 25 explicitly opted-in recipients in one request.
 # Messages are sent sequentially over one authenticated SMTP connection.
@@ -372,6 +376,8 @@ def send_batch():
                     smtp, sender_email, sender_name, subject, body, html_mode, recipient
                 )
                 results.append(result)
+                if index < len(recipients) - 1:
+                    time.sleep(SEND_INTERVAL)
             except smtplib.SMTPAuthenticationError:
                 results.append({
                     "status": "failed", "email": recipient,
