@@ -83,6 +83,14 @@ MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
+# Optional comma/semicolon/newline-separated suppression list.
+# Put unsubscribed addresses, hard bounces, and complaints here.
+SUPPRESSED_EMAILS = {
+    item.strip().casefold()
+    for item in re.split(r"[,;\n]+", os.environ.get("SUPPRESSED_EMAILS", ""))
+    if item.strip()
+}
+
 # One authenticated SMTP connection is reused for the whole request.
 # Messages are sent one at a time. A send interrupted after DATA is not retried
 # automatically because Gmail may already have accepted it (avoids duplicates).
@@ -366,25 +374,43 @@ def send_batch():
             413,
         )
 
+    # Never send to addresses that have unsubscribed, hard-bounced, or complained.
+    # This list is configured by the account owner in the SUPPRESSED_EMAILS
+    # environment variable and should be kept up to date.
+    send_recipients = []
     results = []
+    for recipient in recipients:
+        if recipient.casefold() in SUPPRESSED_EMAILS:
+            results.append({
+                "status": "not_attempted",
+                "email": recipient,
+                "detail": "Skipped because this address is on the suppression list.",
+            })
+        else:
+            send_recipients.append(recipient)
+
     smtp = None
     try:
-        smtp = create_smtp_connection(sender_email, app_password)
-        for index, recipient in enumerate(recipients):
+        if send_recipients:
+            smtp = create_smtp_connection(sender_email, app_password)
+
+        for index, recipient in enumerate(send_recipients):
+            # Apply pacing between every attempted message, including after
+            # a refused address. This is a conservative pause, not a guarantee.
+            if index:
+                time.sleep(SEND_INTERVAL)
             try:
                 result = send_single_email(
                     smtp, sender_email, sender_name, subject, body, html_mode, recipient
                 )
                 results.append(result)
-                if index < len(recipients) - 1:
-                    time.sleep(SEND_INTERVAL)
             except smtplib.SMTPAuthenticationError:
                 results.append({
                     "status": "failed", "email": recipient,
                     "detail": "Gmail authentication failed. Check the Google App Password.",
                 })
                 # Authentication failure affects the connection; remaining sends cannot proceed.
-                for remaining in recipients[index + 1:]:
+                for remaining in send_recipients[index + 1:]:
                     results.append({
                         "status": "failed", "email": remaining,
                         "detail": "Not attempted because Gmail authentication failed.",
@@ -401,7 +427,7 @@ def send_batch():
                 results.append({"status": "failed", "email": recipient, "detail": detail})
                 if 400 <= code < 500:
                     # Stop rather than repeatedly retrying a throttled sender.
-                    for remaining in recipients[index + 1:]:
+                    for remaining in send_recipients[index + 1:]:
                         results.append({
                             "status": "not_attempted", "email": remaining,
                             "detail": "Sending paused after a temporary Gmail SMTP rejection.",
@@ -412,7 +438,7 @@ def send_batch():
                     "status": "unknown", "email": recipient,
                     "detail": "Connection interrupted; delivery status is unknown. Check before retrying.",
                 })
-                for remaining in recipients[index + 1:]:
+                for remaining in send_recipients[index + 1:]:
                     results.append({
                         "status": "not_attempted", "email": remaining,
                         "detail": "Not attempted because the SMTP connection was interrupted.",
@@ -453,6 +479,11 @@ def send_batch():
         "failed": failed,
         "unknown": unknown,
         "not_attempted": not_attempted,
+        "suppressed": sum(
+            item["status"] == "not_attempted"
+            and "suppression list" in item.get("detail", "")
+            for item in results
+        ),
         "results": results,
         "message": "Accepted means Gmail SMTP accepted the message; it does not confirm Inbox placement.",
     }), 200
