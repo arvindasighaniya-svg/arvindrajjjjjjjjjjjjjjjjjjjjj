@@ -494,7 +494,7 @@ def send_batch():
         "unknown": unknown,
         "not_attempted": not_attempted,
         "suppressed": sum(
-            item["status"] == "not_attempted"
+            item["status"] == "not_attempted" 
             and "suppression list" in item.get("detail", "")
             for item in results
         ),
