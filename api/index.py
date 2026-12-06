@@ -4,7 +4,6 @@ import hmac
 import ssl
 import smtplib
 import time
-import random
 import hashlib
 import logging
 import unicodedata
@@ -72,9 +71,8 @@ SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
 SMTP_TIMEOUT = 15
 
-# Set to 0.0 for faster sequential batch sending, or >0 for a pause between sends.
-# Does not guarantee Inbox placement.
-SEND_INTERVAL = 0.0
+# Conservative pause between messages. This does not guarantee Inbox placement.
+SEND_INTERVAL = 1.0
 
 MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
@@ -146,19 +144,6 @@ def safe_header(value, limit=None):
 # SPINTAX AND HTML HELPERS
 # --------------------------------------------------
 
-def expand_spintax(value):
-    if not isinstance(value, str):
-        return ""
-    pattern = re.compile(r"\{([^{}]+)\}")
-    steps = 0
-    while pattern.search(value) and steps < 50:
-        steps += 1
-        value = pattern.sub(
-            lambda match: random.choice(match.group(1).split("|")), value
-        )
-    return value
-
-
 def html_to_plain_text(html_content):
     text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", html_content)
     text = re.sub(r"(?i)<br\s*/?>", "\n", text)
@@ -182,8 +167,8 @@ def build_email(sender_email, sender_name, recipient, subject, body, html_mode=F
         .replace("{{username}}", local_part)
         .replace("{{email}}", recipient)
     )
-    personalized_body = expand_spintax(personalized_body)
-    personalized_subject = expand_spintax(subject)
+    # Keep message wording consistent; do not randomize content to evade filters.
+    personalized_subject = subject
 
     clean_sender = safe_header(sender_name, 100)
     clean_subj = safe_header(personalized_subject, MAX_SUBJECT_LENGTH)
