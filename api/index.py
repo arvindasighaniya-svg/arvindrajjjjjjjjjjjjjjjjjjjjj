@@ -70,30 +70,21 @@ app.config.update(
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 465
-SMTP_TIMEOUT = 25
+SMTP_TIMEOUT = 15
 
-# Conservative one-second pause between messages for opted-in recipients.
-# Gmail may apply additional limits; this does not guarantee Inbox placement.
-SEND_INTERVAL = 1.0
+# Set to 0.0 for faster sequential batch sending, or >0 for a pause between sends.
+# Does not guarantee Inbox placement.
+SEND_INTERVAL = 0.0
 
-# Accept up to 25 explicitly opted-in recipients in one request.
-# Messages are sent sequentially over one authenticated SMTP connection.
-# Gmail may throttle sending; no fixed delivery speed or Inbox placement is guaranteed.
 MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
-# Optional comma/semicolon/newline-separated suppression list.
-# Put unsubscribed addresses, hard bounces, and complaints here.
 SUPPRESSED_EMAILS = {
     item.strip().casefold()
     for item in re.split(r"[,;\n]+", os.environ.get("SUPPRESSED_EMAILS", ""))
     if item.strip()
 }
-
-# One authenticated SMTP connection is reused for the whole request.
-# Messages are sent one at a time. A send interrupted after DATA is not retried
-# automatically because Gmail may already have accepted it (avoids duplicates).
 
 
 # --------------------------------------------------
@@ -101,7 +92,7 @@ SUPPRESSED_EMAILS = {
 # --------------------------------------------------
 
 def json_error(message, status=400):
-    return jsonify({"error": message}), status
+    return jsonify({"success": False, "error": message}), status
 
 
 def clean_email(value):
@@ -142,17 +133,26 @@ def recipient_address(item):
 
 
 def safe_header(value, limit=None):
-    value = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
-    return value[:limit] if limit else value
+    cleaned = unicodedata.normalize("NFKC", str(value or ""))
+    cleaned = "".join(
+        ch for ch in cleaned
+        if ch.isprintable() and not unicodedata.category(ch).startswith("C")
+    )
+    cleaned = re.sub(r"[\r\n]+", " ", cleaned).strip()
+    return cleaned[:limit] if limit else cleaned
 
 
 # --------------------------------------------------
-# SPINTAX AND HTML HELPERS (kept for existing UI)
+# SPINTAX AND HTML HELPERS
 # --------------------------------------------------
 
 def expand_spintax(value):
+    if not isinstance(value, str):
+        return ""
     pattern = re.compile(r"\{([^{}]+)\}")
-    while pattern.search(value):
+    steps = 0
+    while pattern.search(value) and steps < 50:
+        steps += 1
         value = pattern.sub(
             lambda match: random.choice(match.group(1).split("|")), value
         )
@@ -160,7 +160,8 @@ def expand_spintax(value):
 
 
 def html_to_plain_text(html_content):
-    text = re.sub(r"(?i)<br\s*/?>", "\n", html_content)
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", "", html_content)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
     text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
     text = re.sub(r"<[^>]+?>", "", text)
     text = unescape(text)
@@ -184,23 +185,20 @@ def build_email(sender_email, sender_name, recipient, subject, body, html_mode=F
     personalized_body = expand_spintax(personalized_body)
     personalized_subject = expand_spintax(subject)
 
-    message = EmailMessage()
-    sender_name = safe_header(sender_name, 100)
-    personalized_subject = safe_header(personalized_subject, MAX_SUBJECT_LENGTH)
+    clean_sender = safe_header(sender_name, 100)
+    clean_subj = safe_header(personalized_subject, MAX_SUBJECT_LENGTH)
 
-    message["Subject"] = personalized_subject
+    message = EmailMessage()
+    message["Subject"] = clean_subj
     message["From"] = (
-        formataddr((sender_name, sender_email)) if sender_name else sender_email
+        formataddr((clean_sender, sender_email)) if clean_sender else sender_email
     )
     message["To"] = recipient
     message["Reply-To"] = sender_email
-    message["Date"] = formatdate(localtime=True)
+    message["Date"] = formatdate(localtime=False)
     sender_domain = sender_email.rsplit("@", 1)[1]
     message["Message-ID"] = make_msgid(domain=sender_domain)
 
-    # Add one-click unsubscribe metadata only when the owner configures a real
-    # HTTPS unsubscribe endpoint. The endpoint itself must be implemented by
-    # the mailing-list application/provider.
     unsubscribe_url = os.environ.get("UNSUBSCRIBE_URL", "").strip()
     if unsubscribe_url.startswith("https://"):
         message["List-Unsubscribe"] = f"<{unsubscribe_url}>"
@@ -214,12 +212,17 @@ def build_email(sender_email, sender_name, recipient, subject, body, html_mode=F
         )
         message.add_alternative(personalized_body, subtype="html", charset="utf-8")
     else:
-        message.set_content(personalized_body, charset="utf-8")
+        clean_plain = (
+            html_to_plain_text(personalized_body)
+            if "<" in personalized_body and ">" in personalized_body
+            else personalized_body
+        )
+        message.set_content(clean_plain, charset="utf-8")
     return message
 
 
 # --------------------------------------------------
-# SMTP
+# SMTP HELPERS
 # --------------------------------------------------
 
 def create_smtp_connection(sender_email, app_password):
@@ -228,27 +231,40 @@ def create_smtp_connection(sender_email, app_password):
         SMTP_HOST, SMTP_PORT, context=context, timeout=SMTP_TIMEOUT
     )
     try:
+        smtp.ehlo()
         smtp.login(sender_email, app_password)
         return smtp
     except Exception:
-        try:
-            smtp.close()
-        except Exception:
-            pass
+        close_smtp(smtp)
         raise
+
+
+def close_smtp(smtp):
+    if smtp is not None:
+        try:
+            smtp.quit()
+        except Exception:
+            try:
+                smtp.close()
+            except Exception:
+                pass
 
 
 def send_single_email(smtp, sender_email, sender_name, subject, body, html_mode, recipient):
     message = build_email(
         sender_email, sender_name, recipient, subject, body, html_mode
     )
-    refused = smtp.send_message(message)
+    refused = smtp.send_message(
+        message,
+        from_addr=sender_email,
+        to_addrs=[recipient],
+    )
     if refused:
         raise smtplib.SMTPRecipientsRefused(refused)
     return {
         "status": "accepted",
         "email": recipient,
-        "detail": "Accepted by Gmail SMTP; Inbox delivery is not confirmed.",
+        "detail": "Accepted by Gmail SMTP; Inbox placement is not guaranteed.",
     }
 
 
@@ -333,7 +349,12 @@ def send_batch():
     ).strip().replace(" ", "")
     sender_name = safe_header(data.get("senderName") or data.get("sender_name") or "", 100)
     subject = safe_header(data.get("subject") or "")
-    body = str(data.get("body") or "")
+    body = data.get("body")
+    if body is None:
+        body = ""
+    if not isinstance(body, str):
+        return json_error("Message body must be text.")
+
     html_mode = data.get("htmlMode", data.get("is_html", False)) is True
     consent = data.get("consentConfirmed", data.get("consent_confirmed", False)) is True
     raw_recipients = data.get("recipients", [])
@@ -374,9 +395,6 @@ def send_batch():
             413,
         )
 
-    # Never send to addresses that have unsubscribed, hard-bounced, or complained.
-    # This list is configured by the account owner in the SUPPRESSED_EMAILS
-    # environment variable and should be kept up to date.
     send_recipients = []
     results = []
     for recipient in recipients:
@@ -395,9 +413,7 @@ def send_batch():
             smtp = create_smtp_connection(sender_email, app_password)
 
         for index, recipient in enumerate(send_recipients):
-            # Apply pacing between every attempted message, including after
-            # a refused address. This is a conservative pause, not a guarantee.
-            if index:
+            if index and SEND_INTERVAL > 0:
                 time.sleep(SEND_INTERVAL)
             try:
                 result = send_single_email(
@@ -406,19 +422,21 @@ def send_batch():
                 results.append(result)
             except smtplib.SMTPAuthenticationError:
                 results.append({
-                    "status": "failed", "email": recipient,
+                    "status": "failed",
+                    "email": recipient,
                     "detail": "Gmail authentication failed. Check the Google App Password.",
                 })
-                # Authentication failure affects the connection; remaining sends cannot proceed.
                 for remaining in send_recipients[index + 1:]:
                     results.append({
-                        "status": "failed", "email": remaining,
+                        "status": "failed",
+                        "email": remaining,
                         "detail": "Not attempted because Gmail authentication failed.",
                     })
                 break
             except smtplib.SMTPRecipientsRefused:
                 results.append({
-                    "status": "failed", "email": recipient,
+                    "status": "failed",
+                    "email": recipient,
                     "detail": "Gmail refused this recipient address.",
                 })
             except smtplib.SMTPDataError as exc:
@@ -426,27 +444,30 @@ def send_batch():
                 detail = f"Gmail SMTP rejected the message (code {code})."
                 results.append({"status": "failed", "email": recipient, "detail": detail})
                 if 400 <= code < 500:
-                    # Stop rather than repeatedly retrying a throttled sender.
                     for remaining in send_recipients[index + 1:]:
                         results.append({
-                            "status": "not_attempted", "email": remaining,
+                            "status": "not_attempted",
+                            "email": remaining,
                             "detail": "Sending paused after a temporary Gmail SMTP rejection.",
                         })
                     break
             except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError, OSError):
                 results.append({
-                    "status": "unknown", "email": recipient,
+                    "status": "unknown",
+                    "email": recipient,
                     "detail": "Connection interrupted; delivery status is unknown. Check before retrying.",
                 })
                 for remaining in send_recipients[index + 1:]:
                     results.append({
-                        "status": "not_attempted", "email": remaining,
+                        "status": "not_attempted",
+                        "email": remaining,
                         "detail": "Not attempted because the SMTP connection was interrupted.",
                     })
                 break
             except smtplib.SMTPException:
                 results.append({
-                    "status": "failed", "email": recipient,
+                    "status": "failed",
+                    "email": recipient,
                     "detail": "SMTP could not accept this message.",
                 })
     except smtplib.SMTPAuthenticationError:
@@ -458,14 +479,7 @@ def send_batch():
         logger.exception("SMTP connection failed")
         return json_error("Could not connect to Gmail SMTP. Check credentials and try again later.", 502)
     finally:
-        if smtp is not None:
-            try:
-                smtp.quit()
-            except Exception:
-                try:
-                    smtp.close()
-                except Exception:
-                    pass
+        close_smtp(smtp)
 
     accepted = sum(item["status"] == "accepted" for item in results)
     failed = sum(item["status"] == "failed" for item in results)
@@ -485,7 +499,7 @@ def send_batch():
             for item in results
         ),
         "results": results,
-        "message": "Accepted means Gmail SMTP accepted the message; it does not confirm Inbox placement.",
+        "message": "Accepted means Gmail SMTP accepted the message; Inbox placement is not guaranteed.",
     }), 200
 
 
