@@ -72,7 +72,7 @@ SMTP_PORT = 465
 SMTP_TIMEOUT = 15
 
 # Conservative pause between messages. This does not guarantee Inbox placement.
-SEND_INTERVAL = 1.0
+SEND_INTERVAL = 0.1
 
 MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
