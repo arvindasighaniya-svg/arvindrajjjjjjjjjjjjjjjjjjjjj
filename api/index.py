@@ -81,14 +81,15 @@ MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
-# Conservative pacing. This is not an inbox-placement or spam-filter bypass.
+# One-by-one pacing: wait 0.5 seconds between consecutive recipients.
+# This controls sending speed only; it does not guarantee Inbox placement.
 try:
     SEND_INTERVAL_SECONDS = max(
-        1.0,
-        min(float(os.environ.get("SEND_INTERVAL_SECONDS", "1")), 30.0),
+        0.5,
+        min(float(os.environ.get("SEND_INTERVAL_SECONDS", "0.5")), 30.0),
     )
 except (TypeError, ValueError):
-    SEND_INTERVAL_SECONDS = 1.0
+    SEND_INTERVAL_SECONDS = 0.5
 
 
 # ==================================================
