@@ -3,10 +3,10 @@ import re
 import hmac
 import ssl
 import smtplib
+import socket
 import time
 import hashlib
 import logging
-import socket
 import unicodedata
 
 from pathlib import Path
@@ -79,7 +79,6 @@ MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
-# One-by-one pacing: 0.5 seconds (1/2 second) between consecutive recipients.
 try:
     SEND_INTERVAL_SECONDS = max(
         0.5,
@@ -94,7 +93,7 @@ except (TypeError, ValueError):
 # ==================================================
 
 def json_error(message, status=400):
-    return jsonify({"error": message}), status
+    return jsonify({"success": False, "error": message}), status
 
 
 def clean_email(value):
@@ -148,15 +147,18 @@ def recipient_address(item):
 
 
 def safe_header(value, limit=None):
-    value = re.sub(r"[\r\n]+", " ", str(value or "")).strip()
+    cleaned = unicodedata.normalize("NFKC", str(value or ""))
+    cleaned = "".join(
+        ch for ch in cleaned
+        if ch.isprintable() and not unicodedata.category(ch).startswith("C")
+    )
+    cleaned = re.sub(r"[\r\n]+", " ", cleaned).strip()
     if limit:
-        value = value[:limit]
-    return value
+        cleaned = cleaned[:limit]
+    return cleaned
 
 
 class _PlainTextExtractor(HTMLParser):
-    """Convert common HTML structure into readable plain text."""
-
     BLOCK_TAGS = {
         "address", "article", "blockquote", "div", "footer",
         "h1", "h2", "h3", "h4", "h5", "h6", "li",
@@ -168,9 +170,8 @@ class _PlainTextExtractor(HTMLParser):
         self.parts = []
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() == "br":
-            self.parts.append("\n")
-        elif tag.lower() in self.BLOCK_TAGS:
+        lower = tag.lower()
+        if lower == "br" or lower in self.BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
@@ -238,8 +239,9 @@ def build_email(
     )
     message["To"] = recipient
     message["Reply-To"] = sender_email
-    message["Date"] = formatdate(localtime=True)
-    message["Message-ID"] = make_msgid()
+    message["Date"] = formatdate(localtime=False)
+    sender_domain = sender_email.rsplit("@", 1)[1]
+    message["Message-ID"] = make_msgid(domain=sender_domain)
 
     if html_mode:
         plain_text = html_to_plain_text(personalized_body)
@@ -259,7 +261,7 @@ def build_email(
 
 
 # ==================================================
-# SMTP CONNECTION
+# SMTP CONNECTION & SENDING
 # ==================================================
 
 def create_smtp_connection(sender_email, app_password):
@@ -276,10 +278,7 @@ def create_smtp_connection(sender_email, app_password):
         smtp.login(sender_email, app_password)
         return smtp
     except Exception:
-        try:
-            smtp.close()
-        except Exception:
-            pass
+        close_smtp(smtp)
         raise
 
 
@@ -295,10 +294,6 @@ def close_smtp(smtp):
         except Exception:
             pass
 
-
-# ==================================================
-# SINGLE EMAIL SENDER
-# ==================================================
 
 def send_single_email(
     smtp,
@@ -325,8 +320,8 @@ def send_single_email(
     )
 
     if refused:
-        refusal = refused.get(recipient, {})
-        code = refusal.get("code", "unknown")
+        refusal = refused.get(recipient)
+        code = refusal[0] if isinstance(refusal, tuple) and refusal else "unknown"
         return {
             "status": "failed",
             "email": recipient,
@@ -345,7 +340,7 @@ def result_item(status, email, detail):
 
 
 # ==================================================
-# SECURITY HEADERS
+# SECURITY HEADERS & ROUTES
 # ==================================================
 
 @app.after_request
@@ -358,10 +353,6 @@ def security_headers(response):
     response.headers["Vary"] = "Cookie"
     return response
 
-
-# ==================================================
-# LOGIN
-# ==================================================
 
 @app.get("/")
 def home():
@@ -380,16 +371,16 @@ def login():
     supplied_password = request.form.get("password", "")
 
     if not LOGIN_PASSWORD:
-        return render_template(
-            "login.html",
-            error="LOGIN_PASSWORD is not configured.",
-        ), 500
+        return (
+            render_template("login.html", error="LOGIN_PASSWORD is not configured."),
+            500,
+        )
 
     if not hmac.compare_digest(supplied_password, LOGIN_PASSWORD):
-        return render_template(
-            "login.html",
-            error="Incorrect workspace password.",
-        ), 401
+        return (
+            render_template("login.html", error="Incorrect workspace password."),
+            401,
+        )
 
     session.clear()
     session["logged_in"] = True
@@ -411,10 +402,6 @@ def logout():
     return redirect(url_for("login"))
 
 
-# ==================================================
-# BATCH VALIDATION
-# ==================================================
-
 def validate_batch(data, single_mode=False):
     if not isinstance(data, dict):
         return None, "A valid JSON request body is required."
@@ -422,17 +409,20 @@ def validate_batch(data, single_mode=False):
     sender_email = clean_email(
         str(data.get("senderEmail") or data.get("gmail") or "").lower()
     )
-
     app_password = "".join(
         str(data.get("appPassword") or data.get("app_password") or "").split()
     )
-
     sender_name = safe_header(
         data.get("senderName") or data.get("sender_name") or "",
         100,
     )
     subject = safe_header(data.get("subject") or "")
-    body = str(data.get("body") or "")
+    body = data.get("body")
+
+    if body is None:
+        body = ""
+    if not isinstance(body, str):
+        return None, "Message body must be text."
 
     html_mode = data.get("htmlMode", data.get("is_html", False)) is True
     consent = data.get(
@@ -442,16 +432,12 @@ def validate_batch(data, single_mode=False):
 
     if not sender_email.endswith("@gmail.com") or not valid_email(sender_email):
         return None, "Please enter a valid Gmail sender address."
-
     if not app_password:
         return None, "Google App Password is required."
-
     if not subject or len(subject) > MAX_SUBJECT_LENGTH:
         return None, f"Subject must be between 1 and {MAX_SUBJECT_LENGTH} characters."
-
     if not body.strip() or len(body) > MAX_BODY_LENGTH:
         return None, "Message body is empty or too large."
-
     if not consent:
         return None, (
             "Confirm that every recipient explicitly agreed "
@@ -473,13 +459,10 @@ def validate_batch(data, single_mode=False):
 
         for item in raw_recipients:
             address = recipient_address(item)
-
             if not address:
                 continue
-
             if not valid_email(address):
                 return None, f"Invalid email address: {address[:120]}"
-
             key = address.casefold()
             if key not in seen:
                 seen.add(key)
@@ -487,7 +470,6 @@ def validate_batch(data, single_mode=False):
 
         if not recipients:
             return None, "Please provide at least one valid recipient."
-
         if len(recipients) > MAX_RECIPIENTS:
             return None, f"A maximum of {MAX_RECIPIENTS} recipients is allowed."
 
@@ -502,13 +484,8 @@ def validate_batch(data, single_mode=False):
     }, None
 
 
-# ==================================================
-# ONE-BY-ONE SENDER
-# ==================================================
-
 def _run_send(data, single_mode=False):
     batch, error = validate_batch(data, single_mode=single_mode)
-
     if error:
         return json_error(error)
 
