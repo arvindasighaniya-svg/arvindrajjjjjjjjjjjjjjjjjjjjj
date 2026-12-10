@@ -6,7 +6,6 @@ import smtplib
 import time
 import hashlib
 import logging
-import secrets
 import socket
 import unicodedata
 
@@ -50,7 +49,6 @@ LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "")
 if not SESSION_SECRET:
     if os.environ.get("VERCEL") == "1":
         raise RuntimeError("SESSION_SECRET must be configured in Vercel.")
-    # Local-only fallback. Set SESSION_SECRET in production and local .env.
     SESSION_SECRET = hashlib.sha256(
         ("local-session:" + (LOGIN_PASSWORD or "local-development")).encode("utf-8")
     ).hexdigest()
@@ -81,8 +79,7 @@ MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100_000
 
-# One-by-one pacing: wait 0.5 seconds between consecutive recipients.
-# This controls sending speed only; it does not guarantee Inbox placement.
+# One-by-one pacing: 0.5 seconds (1/2 second) between consecutive recipients.
 try:
     SEND_INTERVAL_SECONDS = max(
         0.5,
@@ -199,7 +196,6 @@ def html_to_plain_text(html_content):
         parser.close()
         return parser.get_text()
     except Exception:
-        # Keep a safe readable fallback if malformed HTML is supplied.
         text = re.sub(r"(?i)<br\s*/?>", "\n", html_content)
         text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
         text = re.sub(r"<[^>]+?>", "", text)
@@ -224,7 +220,6 @@ def build_email(
         or local_part
     )
 
-    # Personalization only. No random text variation intended to evade filters.
     personalized_body = (
         body.replace("{{name}}", display_name)
         .replace("{{username}}", local_part)
@@ -339,7 +334,6 @@ def send_single_email(
         }
 
     return {
-        # The dashboard should count this as SMTP accepted, not Inbox delivered.
         "status": "accepted",
         "email": recipient,
         "detail": "Accepted by Gmail SMTP. Inbox delivery is not confirmed.",
@@ -421,7 +415,7 @@ def logout():
 # BATCH VALIDATION
 # ==================================================
 
-def validate_batch(data):
+def validate_batch(data, single_mode=False):
     if not isinstance(data, dict):
         return None, "A valid JSON request body is required."
 
@@ -446,8 +440,6 @@ def validate_batch(data):
         data.get("consent_confirmed", False),
     ) is True
 
-    raw_recipients = data.get("recipients", [])
-
     if not sender_email.endswith("@gmail.com") or not valid_email(sender_email):
         return None, "Please enter a valid Gmail sender address."
 
@@ -466,31 +458,38 @@ def validate_batch(data):
             "to receive your email."
         )
 
-    if not isinstance(raw_recipients, list):
-        return None, "Recipients must be provided as a list."
+    if single_mode:
+        addr = recipient_address(data.get("recipient", ""))
+        if not valid_email(addr):
+            return None, "Please provide a valid recipient email address."
+        recipients = [addr]
+    else:
+        raw_recipients = data.get("recipients", [])
+        if not isinstance(raw_recipients, list):
+            return None, "Recipients must be provided as a list."
 
-    recipients = []
-    seen = set()
+        recipients = []
+        seen = set()
 
-    for item in raw_recipients:
-        address = recipient_address(item)
+        for item in raw_recipients:
+            address = recipient_address(item)
 
-        if not address:
-            continue
+            if not address:
+                continue
 
-        if not valid_email(address):
-            return None, f"Invalid email address: {address[:120]}"
+            if not valid_email(address):
+                return None, f"Invalid email address: {address[:120]}"
 
-        key = address.casefold()
-        if key not in seen:
-            seen.add(key)
-            recipients.append(address)
+            key = address.casefold()
+            if key not in seen:
+                seen.add(key)
+                recipients.append(address)
 
-    if not recipients:
-        return None, "Please provide at least one valid recipient."
+        if not recipients:
+            return None, "Please provide at least one valid recipient."
 
-    if len(recipients) > MAX_RECIPIENTS:
-        return None, f"A maximum of {MAX_RECIPIENTS} recipients is allowed."
+        if len(recipients) > MAX_RECIPIENTS:
+            return None, f"A maximum of {MAX_RECIPIENTS} recipients is allowed."
 
     return {
         "sender_email": sender_email,
@@ -504,19 +503,11 @@ def validate_batch(data):
 
 
 # ==================================================
-# BATCH SENDER
+# ONE-BY-ONE SENDER
 # ==================================================
 
-@app.post("/send-batch")
-def send_batch():
-    if not session.get("logged_in"):
-        return json_error(
-            "Your session has expired. Please sign in again.",
-            401,
-        )
-
-    data = request.get_json(silent=True)
-    batch, error = validate_batch(data)
+def _run_send(data, single_mode=False):
+    batch, error = validate_batch(data, single_mode=single_mode)
 
     if error:
         return json_error(error)
@@ -533,140 +524,4 @@ def send_batch():
     smtp = None
 
     try:
-        smtp = create_smtp_connection(sender_email, app_password)
-
-    except smtplib.SMTPAuthenticationError:
-        return json_error(
-            "Gmail authentication failed. Check the Gmail address and App Password.",
-            502,
-        )
-
-    except (TimeoutError, socket.timeout, ConnectionError, OSError, smtplib.SMTPException):
-        logger.exception("Gmail SMTP connection failed")
-        return json_error(
-            "Could not connect to Gmail SMTP. Check your connection and try later.",
-            502,
-        )
-
-    try:
-        for index, recipient in enumerate(recipients):
-            try:
-                result = send_single_email(
-                    smtp,
-                    sender_email,
-                    sender_name,
-                    subject,
-                    body,
-                    html_mode,
-                    recipient,
-                )
-                results.append(result)
-
-            except smtplib.SMTPAuthenticationError:
-                results.append(result_item(
-                    "failed",
-                    recipient,
-                    "Gmail authentication was rejected.",
-                ))
-                for remaining in recipients[index + 1:]:
-                    results.append(result_item(
-                        "not_attempted",
-                        remaining,
-                        "Stopped because Gmail authentication failed.",
-                    ))
-                break
-
-            except smtplib.SMTPDataError as exc:
-                code = getattr(exc, "smtp_code", 0)
-                results.append(result_item(
-                    "failed",
-                    recipient,
-                    f"Gmail rejected the message (SMTP code {code}).",
-                ))
-
-                # A 4xx response is temporary. Pause the batch instead of
-                # repeatedly retrying and potentially worsening reputation.
-                if 400 <= code < 500:
-                    for remaining in recipients[index + 1:]:
-                        results.append(result_item(
-                            "not_attempted",
-                            remaining,
-                            "Paused after a temporary Gmail rejection.",
-                        ))
-                    break
-
-            except smtplib.SMTPRecipientsRefused:
-                results.append(result_item(
-                    "failed",
-                    recipient,
-                    "Gmail refused this recipient.",
-                ))
-
-            except (smtplib.SMTPServerDisconnected, TimeoutError, socket.timeout,
-                    ConnectionError, OSError):
-                results.append(result_item(
-                    "unknown",
-                    recipient,
-                    "Connection interrupted; delivery status is unknown. Check before retrying.",
-                ))
-                for remaining in recipients[index + 1:]:
-                    results.append(result_item(
-                        "not_attempted",
-                        remaining,
-                        "Not attempted because the SMTP connection was interrupted.",
-                    ))
-                break
-
-            except smtplib.SMTPException:
-                results.append(result_item(
-                    "failed",
-                    recipient,
-                    "SMTP could not accept this message.",
-                ))
-
-            if index < len(recipients) - 1:
-                time.sleep(SEND_INTERVAL_SECONDS)
-
-    finally:
-        close_smtp(smtp)
-
-    accepted = sum(item["status"] == "accepted" for item in results)
-    failed = sum(item["status"] == "failed" for item in results)
-    unknown = sum(item["status"] == "unknown" for item in results)
-    not_attempted = sum(item["status"] == "not_attempted" for item in results)
-
-    return jsonify({
-        "success": (
-            failed == 0
-            and unknown == 0
-            and not_attempted == 0
-            and accepted == len(recipients)
-        ),
-        "total": len(recipients),
-        "accepted": accepted,
-        "sent": accepted,  # Compatibility with older dashboard counters.
-        "failed": failed,
-        "unknown": unknown,
-        "not_attempted": not_attempted,
-        "results": results,
-        "message": "SMTP accepted messages are not proof of Inbox delivery.",
-    }), 200
-
-
-# ==================================================
-# ERROR HANDLERS
-# ==================================================
-
-@app.errorhandler(413)
-def request_too_large(error):
-    return json_error("Request is too large.", 413)
-
-
-@app.errorhandler(500)
-def internal_error(error):
-    logger.exception("Unhandled application error")
-    return json_error("An internal application error occurred.", 500)
-
-
-# Vercel entry point
-application = app
+        smtp = create_smtp_connection(sender
