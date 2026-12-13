@@ -9,6 +9,7 @@ import logging
 import secrets
 import socket
 import unicodedata
+import hashlib
 
 from pathlib import Path
 from datetime import timedelta
@@ -19,26 +20,16 @@ from email.utils import formataddr, make_msgid, formatdate
 from threading import Lock
 
 from flask import (
-    Flask,
-    request,
-    jsonify,
-    render_template,
-    redirect,
-    url_for,
-    session,
-    make_response,
+    Flask, request, jsonify, render_template,
+    redirect, url_for, session
 )
 
 # =========================================================
-# LOGGING
+# LOGGING AND PROJECT
 # =========================================================
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
-# =========================================================
-# PROJECT PATHS
-# =========================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -46,16 +37,15 @@ app = Flask(
     __name__,
     template_folder=str(PROJECT_ROOT / "templates"),
     static_folder=str(PROJECT_ROOT / "static"),
-    static_url_path="/static",
+    static_url_path="/static"
 )
 
 # =========================================================
-# SECURITY SETTINGS
+# SECURITY
 # =========================================================
 
 LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "").strip()
 SESSION_SECRET = os.environ.get("SESSION_SECRET", "").strip()
-
 IS_VERCEL = os.environ.get("VERCEL") == "1"
 
 if IS_VERCEL and not SESSION_SECRET:
@@ -63,7 +53,6 @@ if IS_VERCEL and not SESSION_SECRET:
 
 if not SESSION_SECRET:
     if LOGIN_PASSWORD:
-        import hashlib
         SESSION_SECRET = hashlib.sha256(
             LOGIN_PASSWORD.encode("utf-8")
         ).hexdigest()
@@ -77,11 +66,11 @@ app.config.update(
     SESSION_COOKIE_SECURE=IS_VERCEL,
     SESSION_COOKIE_SAMESITE="Lax",
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
-    MAX_CONTENT_LENGTH=1024 * 1024,
+    MAX_CONTENT_LENGTH=1024 * 1024
 )
 
 # =========================================================
-# EMAIL SETTINGS
+# EMAIL CONFIGURATION
 # =========================================================
 
 SMTP_HOST = "smtp.gmail.com"
@@ -92,15 +81,14 @@ MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100000
 
-# One recipient per email. Wait 2 seconds between recipients.
+GROUP_SIZE = 8
 SEND_INTERVAL_SECONDS = 2.0
+INITIAL_PROCESSING_SECONDS = 1.0
 
-# This lock protects only this Python process.
-# It is NOT a distributed lock across Vercel instances.
 SEND_LOCK = Lock()
 
 # =========================================================
-# RESPONSE HELPERS
+# HELPERS
 # =========================================================
 
 def json_error(message, status=400):
@@ -127,15 +115,19 @@ def clean_text(value, max_length=None):
     return value
 
 
+def safe_header(value, max_length=200):
+    value = clean_text(value, max_length)
+    return value.replace("\r", " ").replace("\n", " ")
+
+
 # =========================================================
 # EMAIL VALIDATION
 # =========================================================
 
 EMAIL_PATTERN = re.compile(
     r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
-    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
-    r"[A-Za-z0-9])?(?:\.[A-Za-z0-9]"
-    r"(?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
 )
 
 
@@ -167,23 +159,11 @@ def recipient_address(item):
     if not valid_email(email):
         return None
 
-    return {
-        "email": email,
-        "name": name
-    }
-
-
-def safe_header(value, max_length=200):
-    value = clean_text(value, max_length)
-
-    # Prevent header injection.
-    value = value.replace("\r", " ").replace("\n", " ")
-
-    return value
+    return {"email": email, "name": name}
 
 
 # =========================================================
-# HTML TO PLAIN TEXT
+# HTML TO TEXT
 # =========================================================
 
 class PlainTextParser(HTMLParser):
@@ -219,15 +199,14 @@ def html_to_plain_text(html):
 # =========================================================
 
 def personalize_message(text, recipient):
-    name = recipient.get("name", "")
     email = recipient.get("email", "")
-
+    name = recipient.get("name", "")
     username = email.split("@", 1)[0] if email else ""
 
     replacements = {
         "{{name}}": name,
         "{{username}}": username,
-        "{{email}}": email,
+        "{{email}}": email
     }
 
     result = str(text or "")
@@ -239,7 +218,7 @@ def personalize_message(text, recipient):
 
 
 # =========================================================
-# EMAIL BUILDING
+# BUILD EMAIL
 # =========================================================
 
 def build_email(
@@ -253,10 +232,9 @@ def build_email(
     message = EmailMessage()
 
     sender_name = safe_header(sender_name, 120)
-    subject = safe_header(subject, MAX_SUBJECT_LENGTH)
-
-    recipient_email = recipient["email"]
-    recipient_name = safe_header(recipient.get("name", ""), 120)
+    recipient_name = safe_header(
+        recipient.get("name", ""), 120
+    )
 
     if sender_name:
         message["From"] = formataddr(
@@ -267,29 +245,32 @@ def build_email(
 
     if recipient_name:
         message["To"] = formataddr(
-            (recipient_name, recipient_email)
+            (recipient_name, recipient["email"])
         )
     else:
-        message["To"] = recipient_email
+        message["To"] = recipient["email"]
 
-    message["Subject"] = subject
+    message["Subject"] = safe_header(
+        subject, MAX_SUBJECT_LENGTH
+    )
     message["Reply-To"] = sender_email
     message["Date"] = formatdate(localtime=True)
     message["Message-ID"] = make_msgid()
 
     personalized_body = personalize_message(
-        body,
-        recipient
+        body, recipient
     )
 
     if is_html:
         plain_body = html_to_plain_text(personalized_body)
 
         if not plain_body:
-            plain_body = "Please view this message in an HTML-compatible email client."
+            plain_body = (
+                "Please view this message in an "
+                "HTML-compatible email client."
+            )
 
         message.set_content(plain_body)
-
         message.add_alternative(
             personalized_body,
             subtype="html"
@@ -301,7 +282,7 @@ def build_email(
 
 
 # =========================================================
-# SMTP CONNECTION
+# SMTP
 # =========================================================
 
 def create_smtp_connection(sender_email, app_password):
@@ -332,7 +313,7 @@ def close_smtp(smtp):
 
 
 # =========================================================
-# SEND ONE EMAIL TO ONE RECIPIENT
+# SEND ONE RECIPIENT
 # =========================================================
 
 def send_single_email(
@@ -348,16 +329,14 @@ def send_single_email(
 
     try:
         message = build_email(
-            sender_email=sender_email,
-            sender_name=sender_name,
-            recipient=recipient,
-            subject=subject,
-            body=body,
-            is_html=is_html
+            sender_email,
+            sender_name,
+            recipient,
+            subject,
+            body,
+            is_html
         )
 
-        # A separate SMTP connection and a single recipient
-        # for each send operation.
         smtp = create_smtp_connection(
             sender_email,
             app_password
@@ -373,58 +352,61 @@ def send_single_email(
             return {
                 "email": recipient["email"],
                 "status": "failed",
-                "message": "Recipient was refused by the SMTP server."
+                "message": "Recipient refused by SMTP."
             }
 
         return {
             "email": recipient["email"],
             "status": "accepted",
-            "message": "Accepted by Gmail SMTP. Inbox delivery is not guaranteed."
+            "message": (
+                "Accepted by Gmail SMTP; Inbox delivery "
+                "is not confirmed."
+            )
         }
 
     except smtplib.SMTPAuthenticationError:
-        logger.warning("Gmail SMTP authentication failed.")
+        logger.warning("SMTP authentication failed.")
 
         return {
             "email": recipient["email"],
             "status": "failed",
-            "message": "Gmail authentication failed. Check your App Password."
+            "message": "Gmail authentication failed."
         }
 
     except smtplib.SMTPRecipientsRefused:
         return {
             "email": recipient["email"],
             "status": "failed",
-            "message": "Gmail refused the recipient address."
-        }
-
-    except smtplib.SMTPException as exc:
-        logger.warning("SMTP error for recipient: %s", recipient["email"])
-
-        return {
-            "email": recipient["email"],
-            "status": "failed",
-            "message": "SMTP rejected or failed this email."
+            "message": "Gmail refused this recipient."
         }
 
     except (socket.timeout, TimeoutError):
         return {
             "email": recipient["email"],
             "status": "unknown",
-            "message": "SMTP timed out. The final acceptance status is unknown."
+            "message": "SMTP timed out; final status is unknown."
+        }
+
+    except smtplib.SMTPException:
+        logger.exception("SMTP error.")
+
+        return {
+            "email": recipient["email"],
+            "status": "failed",
+            "message": "SMTP sending error."
         }
 
     except OSError:
-        logger.exception("Network error while sending email.")
+        logger.exception("Network error.")
 
         return {
             "email": recipient["email"],
             "status": "unknown",
-            "message": "Network error. The final acceptance status is unknown."
+            "message": "Network error; final status is unknown."
         }
 
     except Exception:
-        logger.exception("Unexpected email sending error.")
+        logger.exception("Unexpected sending error.")
 
         return {
             "email": recipient["email"],
@@ -437,7 +419,7 @@ def send_single_email(
 
 
 # =========================================================
-# RECIPIENT VALIDATION
+# VALIDATE REQUEST
 # =========================================================
 
 def validate_batch(data):
@@ -464,8 +446,7 @@ def validate_batch(data):
     )
 
     is_html = data.get(
-        "isHtml",
-        data.get("is_html", False)
+        "isHtml", data.get("is_html", False)
     )
 
     consent = data.get(
@@ -474,28 +455,28 @@ def validate_batch(data):
     )
 
     if not isinstance(consent, bool) or not consent:
-        return None, "Please confirm that recipients have given permission to receive these emails."
-
-    if not sender_email.endswith("@gmail.com"):
-        return None, "Please use a valid Gmail sender address."
+        return None, "Recipient permission confirmation is required."
 
     if not valid_email(sender_email):
         return None, "Invalid sender email address."
 
-    if not app_password or len(app_password) != 16:
-        return None, "Please enter your valid 16-character Gmail App Password."
+    if not sender_email.endswith("@gmail.com"):
+        return None, "Please use a valid Gmail sender address."
+
+    if len(app_password) != 16:
+        return None, "A valid 16-character Gmail App Password is required."
 
     if not subject:
         return None, "Email subject is required."
 
     if not body:
-        return None, "Email message cannot be empty."
+        return None, "Email body cannot be empty."
 
     if len(body) > MAX_BODY_LENGTH:
         return None, "Email body is too long."
 
     if not isinstance(is_html, bool):
-        return None, "Invalid HTML email setting."
+        return None, "Invalid HTML setting."
 
     raw_recipients = data.get("recipients", [])
 
@@ -516,32 +497,27 @@ def validate_batch(data):
 
         email = recipient["email"]
 
-        if email == sender_email:
-            continue
-
-        if email in seen:
+        if email == sender_email or email in seen:
             continue
 
         seen.add(email)
         recipients.append(recipient)
 
     if not recipients:
-        return None, "No valid recipient addresses were found."
+        return None, "No valid recipients found."
 
     if len(recipients) > MAX_RECIPIENTS:
-        return None, f"You can send a maximum of {MAX_RECIPIENTS} recipients per request."
+        return None, f"Maximum {MAX_RECIPIENTS} recipients allowed."
 
-    validated = {
+    return {
         "sender_email": sender_email,
         "sender_name": sender_name,
         "app_password": app_password,
         "subject": subject,
         "body": body,
         "is_html": is_html,
-        "recipients": recipients,
-    }
-
-    return validated, None
+        "recipients": recipients
+    }, None
 
 
 # =========================================================
@@ -552,14 +528,16 @@ def validate_batch(data):
 def add_security_headers(response):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
-    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Referrer-Policy"] = (
+        "strict-origin-when-cross-origin"
+    )
     response.headers["Cache-Control"] = "no-store"
 
     return response
 
 
 # =========================================================
-# MAIN DASHBOARD
+# DASHBOARD
 # =========================================================
 
 @app.route("/", methods=["GET"])
@@ -588,9 +566,7 @@ def login():
             error="LOGIN_PASSWORD is not configured."
         ), 500
 
-    data = request.form
-
-    submitted_password = data.get("password", "")
+    submitted_password = request.form.get("password", "")
 
     if not hmac.compare_digest(
         submitted_password,
@@ -631,7 +607,7 @@ def logout():
 
 
 # =========================================================
-# SEND EMAILS ONE BY ONE
+# SEND GROUPS OF 8, ONE RECIPIENT AT A TIME
 # =========================================================
 
 @app.route("/send-batch", methods=["POST"])
@@ -643,7 +619,7 @@ def send_batch():
         )
 
     if not request.is_json:
-        return json_error("Request must contain JSON data.", 400)
+        return json_error("JSON request required.", 400)
 
     data = request.get_json(silent=True)
 
@@ -655,12 +631,14 @@ def send_batch():
     if error:
         return json_error(error, 400)
 
-    # Prevent overlapping jobs in this Python process.
     if not SEND_LOCK.acquire(blocking=False):
         return json_error(
-            "Another sending job is already running. Please wait.",
+            "Another sending job is already running.",
             409
         )
+
+    recipients = validated["recipients"]
+    total = len(recipients)
 
     results = []
     accepted = 0
@@ -668,11 +646,23 @@ def send_batch():
     unknown = 0
     not_attempted = 0
 
-    recipients = validated["recipients"]
-    total = len(recipients)
+    total_groups = (total + GROUP_SIZE - 1) // GROUP_SIZE
 
     try:
+        # Initial validation/processing delay.
+        time.sleep(INITIAL_PROCESSING_SECONDS)
+
         for index, recipient in enumerate(recipients):
+            group_number = (index // GROUP_SIZE) + 1
+            position_in_group = (index % GROUP_SIZE) + 1
+
+            logger.info(
+                "Processing group %s/%s, recipient %s/%s",
+                group_number,
+                total_groups,
+                position_in_group,
+                min(GROUP_SIZE, total - ((group_number - 1) * GROUP_SIZE))
+            )
 
             result = send_single_email(
                 sender_email=validated["sender_email"],
@@ -684,64 +674,62 @@ def send_batch():
                 is_html=validated["is_html"]
             )
 
+            result["group"] = group_number
+            result["position"] = position_in_group
+            result["completed"] = index + 1
+            result["total"] = total
+
             results.append(result)
 
-            status = result["status"]
-
-            if status == "accepted":
+            if result["status"] == "accepted":
                 accepted += 1
 
-            elif status == "unknown":
+            elif result["status"] == "unknown":
                 unknown += 1
-
-                # Do not automatically retry an uncertain send.
-                # Stop the job to avoid accidental duplicate emails.
                 not_attempted = total - index - 1
                 break
 
             else:
                 failed += 1
 
-                # Authentication and network problems should not
-                # trigger repeated attempts for the remaining users.
                 if "authentication" in result["message"].lower():
                     not_attempted = total - index - 1
                     break
 
-            # Wait between recipient sends, not after the final one.
+            # Controlled interval between individual emails.
             if index < total - 1:
                 time.sleep(SEND_INTERVAL_SECONDS)
 
-        success = failed == 0 and unknown == 0
-
         return jsonify({
-            "success": success,
+            "success": failed == 0 and unknown == 0,
             "total": total,
+            "total_groups": total_groups,
+            "group_size": GROUP_SIZE,
             "accepted": accepted,
             "failed": failed,
             "unknown": unknown,
             "not_attempted": not_attempted,
+            "completed": len(results),
             "results": results,
             "message": (
-                "Sending process completed. Accepted by Gmail SMTP does not mean Inbox delivery."
+                "Sending process finished. SMTP acceptance does not "
+                "confirm Inbox delivery."
             )
         })
 
     except Exception:
-        logger.exception("Sending job failed unexpectedly.")
+        logger.exception("Sending job failed.")
 
         return jsonify({
             "success": False,
             "total": total,
+            "completed": len(results),
             "accepted": accepted,
             "failed": failed,
             "unknown": unknown,
-            "not_attempted": max(
-                0,
-                total - len(results)
-            ),
+            "not_attempted": max(0, total - len(results)),
             "results": results,
-            "message": "The sending process stopped because of an unexpected error."
+            "message": "Sending process stopped due to an unexpected error."
         }), 500
 
     finally:
@@ -760,7 +748,7 @@ def request_too_large(error):
 @app.errorhandler(404)
 def not_found(error):
     if request.path.startswith("/send"):
-        return json_error("Requested endpoint was not found.", 404)
+        return json_error("Endpoint not found.", 404)
 
     return "Page not found.", 404
 
