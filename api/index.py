@@ -1,4 +1,3 @@
-
 import os
 import re
 import hmac
@@ -81,9 +80,9 @@ MAX_RECIPIENTS = 25
 MAX_SUBJECT_LENGTH = 200
 MAX_BODY_LENGTH = 100000
 
-GROUP_SIZE = 4
-SEND_INTERVAL_SECONDS = 0.20
-INITIAL_PROCESSING_SECONDS = 0.10
+GROUP_SIZE = 8  # Display-only grouping; emails are still sent one at a time.
+SEND_INTERVAL_SECONDS = 1.0  # Small, conservative pause between recipients.
+INITIAL_PROCESSING_SECONDS = 0.0
 
 SEND_LOCK = Lock()
 
@@ -313,109 +312,46 @@ def close_smtp(smtp):
 
 
 # =========================================================
-# SEND ONE RECIPIENT
+# SEND ONE RECIPIENT (SEQUENTIAL, SHARED SMTP CONNECTION)
 # =========================================================
 
-def send_single_email(
+def send_one_on_connection(
+    smtp,
     sender_email,
-    app_password,
     sender_name,
     recipient,
     subject,
     body,
     is_html
 ):
-    smtp = None
+    """Send exactly one message using the already-authenticated SMTP session."""
+    message = build_email(
+        sender_email,
+        sender_name,
+        recipient,
+        subject,
+        body,
+        is_html
+    )
 
-    try:
-        message = build_email(
-            sender_email,
-            sender_name,
-            recipient,
-            subject,
-            body,
-            is_html
-        )
+    refused = smtp.send_message(
+        message,
+        from_addr=sender_email,
+        to_addrs=[recipient["email"]]
+    )
 
-        smtp = create_smtp_connection(
-            sender_email,
-            app_password
-        )
-
-        refused = smtp.send_message(
-            message,
-            from_addr=sender_email,
-            to_addrs=[recipient["email"]]
-        )
-
-        if refused:
-            return {
-                "email": recipient["email"],
-                "status": "failed",
-                "message": "Recipient refused by SMTP."
-            }
-
-        return {
-            "email": recipient["email"],
-            "status": "accepted",
-            "message": (
-                "Accepted by Gmail SMTP; Inbox delivery "
-                "is not confirmed."
-            )
-        }
-
-    except smtplib.SMTPAuthenticationError:
-        logger.warning("SMTP authentication failed.")
-
+    if refused:
         return {
             "email": recipient["email"],
             "status": "failed",
-            "message": "Gmail authentication failed."
+            "message": "Recipient refused by SMTP."
         }
 
-    except smtplib.SMTPRecipientsRefused:
-        return {
-            "email": recipient["email"],
-            "status": "failed",
-            "message": "Gmail refused this recipient."
-        }
-
-    except (socket.timeout, TimeoutError):
-        return {
-            "email": recipient["email"],
-            "status": "unknown",
-            "message": "SMTP timed out; final status is unknown."
-        }
-
-    except smtplib.SMTPException:
-        logger.exception("SMTP error.")
-
-        return {
-            "email": recipient["email"],
-            "status": "failed",
-            "message": "SMTP sending error."
-        }
-
-    except OSError:
-        logger.exception("Network error.")
-
-        return {
-            "email": recipient["email"],
-            "status": "unknown",
-            "message": "Network error; final status is unknown."
-        }
-
-    except Exception:
-        logger.exception("Unexpected sending error.")
-
-        return {
-            "email": recipient["email"],
-            "status": "failed",
-            "message": "Unexpected sending error."
-        }
-
-    finally:
-        close_smtp(smtp)
+    return {
+        "email": recipient["email"],
+        "status": "accepted",
+        "message": "Accepted by Gmail SMTP; Inbox delivery is not confirmed."
+    }
 
 
 # =========================================================
@@ -607,7 +543,7 @@ def logout():
 
 
 # =========================================================
-# SEND GROUPS OF 8, ONE RECIPIENT AT A TIME
+# SEND RECIPIENTS ONE BY ONE
 # =========================================================
 
 @app.route("/send-batch", methods=["POST"])
@@ -622,89 +558,106 @@ def send_batch():
         return json_error("JSON request required.", 400)
 
     data = request.get_json(silent=True)
-
     if not isinstance(data, dict):
         return json_error("Invalid request data.", 400)
 
     validated, error = validate_batch(data)
-
     if error:
         return json_error(error, 400)
 
     if not SEND_LOCK.acquire(blocking=False):
-        return json_error(
-            "Another sending job is already running.",
-            409
-        )
+        return json_error("Another sending job is already running.", 409)
 
     recipients = validated["recipients"]
     total = len(recipients)
+    total_groups = (total + GROUP_SIZE - 1) // GROUP_SIZE
 
     results = []
     accepted = 0
     failed = 0
     unknown = 0
     not_attempted = 0
-
-    total_groups = (total + GROUP_SIZE - 1) // GROUP_SIZE
+    smtp = None
 
     try:
-        # Initial validation/processing delay.
-        time.sleep(INITIAL_PROCESSING_SECONDS)
+        # Authenticate once. Reusing this connection avoids a new TLS/login
+        # handshake for every recipient while preserving one-by-one sending.
+        smtp = create_smtp_connection(
+            validated["sender_email"],
+            validated["app_password"]
+        )
 
         for index, recipient in enumerate(recipients):
             group_number = (index // GROUP_SIZE) + 1
             position_in_group = (index % GROUP_SIZE) + 1
 
             logger.info(
-                "Processing group %s/%s, recipient %s/%s",
+                "Sending recipient %s/%s (group %s/%s, position %s/%s)",
+                index + 1,
+                total,
                 group_number,
                 total_groups,
                 position_in_group,
                 min(GROUP_SIZE, total - ((group_number - 1) * GROUP_SIZE))
             )
 
-            result = send_single_email(
-                sender_email=validated["sender_email"],
-                app_password=validated["app_password"],
-                sender_name=validated["sender_name"],
-                recipient=recipient,
-                subject=validated["subject"],
-                body=validated["body"],
-                is_html=validated["is_html"]
-            )
+            try:
+                result = send_one_on_connection(
+                    smtp=smtp,
+                    sender_email=validated["sender_email"],
+                    sender_name=validated["sender_name"],
+                    recipient=recipient,
+                    subject=validated["subject"],
+                    body=validated["body"],
+                    is_html=validated["is_html"]
+                )
+            except smtplib.SMTPRecipientsRefused:
+                result = {
+                    "email": recipient["email"],
+                    "status": "failed",
+                    "message": "Gmail refused this recipient."
+                }
+            except (socket.timeout, TimeoutError, OSError) as exc:
+                logger.warning("SMTP connection issue while sending to %s: %s", recipient["email"], exc)
+                result = {
+                    "email": recipient["email"],
+                    "status": "unknown",
+                    "message": "Connection interrupted; final delivery status is unknown. Remaining recipients were not attempted."
+                }
+            except smtplib.SMTPException:
+                logger.exception("SMTP error while sending to %s", recipient["email"])
+                result = {
+                    "email": recipient["email"],
+                    "status": "unknown",
+                    "message": "SMTP error; final delivery status may be unknown. Remaining recipients were not attempted."
+                }
 
             result["group"] = group_number
             result["position"] = position_in_group
             result["completed"] = index + 1
             result["total"] = total
-
             results.append(result)
 
             if result["status"] == "accepted":
                 accepted += 1
-
             elif result["status"] == "unknown":
                 unknown += 1
                 not_attempted = total - index - 1
                 break
-
             else:
                 failed += 1
 
-                if "authentication" in result["message"].lower():
-                    not_attempted = total - index - 1
-                    break
-
-            # Controlled interval between individual emails.
+            # Do not start the next recipient until this recipient's send
+            # attempt has returned. This is strictly sequential, never parallel.
             if index < total - 1:
                 time.sleep(SEND_INTERVAL_SECONDS)
 
         return jsonify({
-            "success": failed == 0 and unknown == 0,
+            "success": failed == 0 and unknown == 0 and not_attempted == 0,
             "total": total,
             "total_groups": total_groups,
             "group_size": GROUP_SIZE,
+            "sending_mode": "sequential_one_by_one",
             "accepted": accepted,
             "failed": failed,
             "unknown": unknown,
@@ -717,9 +670,23 @@ def send_batch():
             )
         })
 
+    except smtplib.SMTPAuthenticationError:
+        logger.warning("SMTP authentication failed.")
+        not_attempted = total - len(results)
+        return jsonify({
+            "success": False,
+            "total": total,
+            "completed": len(results),
+            "accepted": accepted,
+            "failed": failed + 1,
+            "unknown": unknown,
+            "not_attempted": not_attempted,
+            "results": results,
+            "message": "Gmail authentication failed. Check the sender address and App Password."
+        }), 401
+
     except Exception:
         logger.exception("Sending job failed.")
-
         return jsonify({
             "success": False,
             "total": total,
@@ -733,6 +700,7 @@ def send_batch():
         }), 500
 
     finally:
+        close_smtp(smtp)
         SEND_LOCK.release()
 
 
