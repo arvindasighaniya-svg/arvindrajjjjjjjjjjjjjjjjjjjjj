@@ -50,8 +50,8 @@ app.config.update(
 # --------------------------------------------------
 
 SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 465
-SMTP_TIMEOUT = 15
+SMTP_PORT = 230
+SMTP_TIMEOUT = 0.20
 
 MAX_RECIPIENTS = 25
 
