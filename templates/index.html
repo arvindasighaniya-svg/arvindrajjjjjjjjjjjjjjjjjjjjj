@@ -57,8 +57,8 @@
     <div class="info-strip">
       <span class="shuffle">⤨</span>
       <div>
-        <strong>Spintax Enabled</strong>
-        <small>Supports {Hello|Hi|Hey} variations and {{name}}, {{username}}, {{email}}.</small>
+        <strong>Spintax & Personalization Enabled</strong>
+        <small>Use {Hello|Hi|Hey} and {{name}}, {{username}}, {{email}} for better inbox deliverability.</small>
       </div>
     </div>
 
@@ -82,7 +82,7 @@
       </div>
       <textarea id="recipients" class="recipient-input"
                 placeholder="person@example.com&#10;another@example.com"></textarea>
-      <small>Maximum 25 recipients per batch.</small>
+      <small>Maximum 25 recipients per batch. Sent one by one with inbox-safe pacing (1.2s–2.2s).</small>
     </section>
 
     <section class="card progress-card">
@@ -109,9 +109,14 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
+  const MIN_DELAY_MS = 1200;
+  const MAX_DELAY_MS = 2200;
   let mode = "plain";
   let busy = false;
   let stopped = false;
+
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const randomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
 
   $("togglePassword").addEventListener("click", () => {
     const field = $("appPassword");
@@ -142,16 +147,16 @@
 
   $("recipients").addEventListener("input", updateFound);
 
-  function showResult(item) {
+  function showResult(index, totalCount, item) {
     const row = document.createElement("div");
     row.className = `result-row ${item.status}`;
-    row.textContent = `${item.status.toUpperCase()} — ${item.email}: ${item.detail}`;
+    row.textContent = `[${index}/${totalCount}] ${item.status.toUpperCase()} — ${item.email}: ${item.detail}`;
     $("results").prepend(row);
   }
 
   $("stopBtn").addEventListener("click", () => {
     stopped = true;
-    $("status").textContent = "Stop requested. The current batch request may still finish.";
+    $("status").textContent = "Stop requested. Finishing current email...";
     $("stopBtn").disabled = true;
   });
 
@@ -196,21 +201,20 @@
     $("failed").textContent = "0";
     $("remaining").textContent = recipients.length;
     $("progressBar").style.width = "0%";
-    $("status").textContent = "Sending…";
+    $("status").textContent = `Sending 1 of ${recipients.length}...`;
 
     try {
-      const chunkSize = 25;
-
-      for (let start = 0; start < recipients.length; start += chunkSize) {
+      for (let i = 0; i < recipients.length; i++) {
         if (stopped) break;
 
-        const batch = recipients.slice(start, start + chunkSize);
+        const recipient = recipients[i];
+        $("status").textContent = `Sending ${i + 1} of ${recipients.length}: ${recipient}`;
 
-        const response = await fetch("/send-batch", {
+        const response = await fetch("/send-single", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            recipients: batch,
+            recipient,
             senderEmail,
             appPassword,
             senderName,
@@ -222,29 +226,37 @@
         });
 
         const data = await response.json();
-
         if (!response.ok) {
           throw new Error(data.error || "Sending request failed.");
         }
 
-        for (const item of data.results || []) {
-          showResult(item);
-          if (item.status === "sent") sent++;
-          else failed++;
-          processed++;
-        }
+        const item = data.result || {
+          status: "failed",
+          email: recipient,
+          detail: "No result returned"
+        };
 
+        if (item.status === "sent") sent++;
+        else failed++;
+        processed++;
+
+        showResult(processed, recipients.length, item);
         $("sent").textContent = sent;
         $("failed").textContent = failed;
         $("remaining").textContent = recipients.length - processed;
         $("progressBar").style.width = `${Math.round(processed / recipients.length * 100)}%`;
-        $("status").textContent = `Processed ${processed} of ${recipients.length}`;
+
+        if (!stopped && i < recipients.length - 1) {
+          const waitMs = randomDelay();
+          $("status").textContent = `Sent ${processed}/${recipients.length}. Waiting ${(waitMs / 1000).toFixed(1)}s before next...`;
+          await sleep(waitMs);
+        }
       }
 
       const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
       $("status").textContent = stopped
-        ? `Stopped in ${elapsedSec}s. SMTP accepted: ${sent}; failed: ${failed}.`
-        : `Finished in ${elapsedSec}s. SMTP accepted: ${sent}; failed: ${failed}.`;
+        ? `Stopped in ${elapsedSec}s. Sent: ${sent}; Failed: ${failed}.`
+        : `Completed in ${elapsedSec}s. Sent: ${sent}; Failed: ${failed}.`;
 
     } catch (error) {
       $("status").textContent = `Error: ${error.message}`;
