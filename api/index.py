@@ -1,6 +1,6 @@
 import os
 import re
-import hmac 
+import hmac
 import ssl
 import smtplib
 import time
@@ -382,7 +382,7 @@ def validate_batch(data):
     )
 
     is_html = data.get(
-        "isHtml", data.get("is_html", False)
+        "isHtml", data.get("is_html", data.get("htmlMode", False))
     )
 
     consent = data.get(
@@ -414,9 +414,13 @@ def validate_batch(data):
     if not isinstance(is_html, bool):
         return None, "Invalid HTML setting."
 
-    raw_recipients = data.get("recipients", [])
+    raw_recipients = data.get(
+        "recipients", data.get("recipient", data.get("email", []))
+    )
 
-    if isinstance(raw_recipients, str):
+    if isinstance(raw_recipients, dict):
+        raw_recipients = [raw_recipients]
+    elif isinstance(raw_recipients, str):
         raw_recipients = re.split(r"[,;\n]+", raw_recipients)
 
     if not isinstance(raw_recipients, list):
@@ -547,6 +551,7 @@ def logout():
 # =========================================================
 
 @app.route("/send-batch", methods=["POST"])
+@app.route("/send-single", methods=["POST"])
 def send_batch():
     if not login_required():
         return json_error(
@@ -565,10 +570,14 @@ def send_batch():
     if error:
         return json_error(error, 400)
 
+    recipients = validated["recipients"]
+    single_endpoint = request.path == "/send-single"
+    if single_endpoint and len(recipients) != 1:
+        return json_error("/send-single accepts exactly one recipient. Use /send-batch for a list.", 400)
+
     if not SEND_LOCK.acquire(blocking=False):
         return json_error("Another sending job is already running.", 409)
 
-    recipients = validated["recipients"]
     total = len(recipients)
     total_groups = (total + GROUP_SIZE - 1) // GROUP_SIZE
 
@@ -580,6 +589,12 @@ def send_batch():
     smtp = None
 
     try:
+        # The legacy /send-single route opens a fresh SMTP session per request.
+        # Enforce a conservative pause there as well; do not let a 0.10s browser
+        # timer create rapid repeated SMTP logins.
+        if single_endpoint:
+            time.sleep(SEND_INTERVAL_SECONDS)
+
         # Authenticate once. Reusing this connection avoids a new TLS/login
         # handshake for every recipient while preserving one-by-one sending.
         smtp = create_smtp_connection(
@@ -614,8 +629,21 @@ def send_batch():
             except smtplib.SMTPAuthenticationError:
                 # Authentication failure is account-wide; stop immediately.
                 logger.warning("SMTP authentication failed during the sending job.")
-                not_attempted = total - index
-                return jsonify({
+                auth_result = {
+                    "email": recipient["email"],
+                    "status": "failed",
+                    "message": "Gmail authentication failed. Check the sender address and 16-character App Password."
+                }
+                auth_result.update({
+                    "group": group_number,
+                    "position": position_in_group,
+                    "completed": index + 1,
+                    "total": total
+                })
+                results.append(auth_result)
+                failed += 1
+                not_attempted = total - index - 1
+                payload = {
                     "success": False,
                     "total": total,
                     "total_groups": total_groups,
@@ -623,17 +651,37 @@ def send_batch():
                     "sending_mode": "sequential_one_by_one",
                     "completed": len(results),
                     "accepted": accepted,
-                    "failed": failed + 1,
+                    "failed": failed,
                     "unknown": unknown,
                     "not_attempted": not_attempted,
                     "results": results,
                     "message": "Gmail authentication failed. Check the sender address and App Password."
-                }), 401
-            except smtplib.SMTPRecipientsRefused:
+                }
+                if single_endpoint:
+                    payload["result"] = auth_result
+                return jsonify(payload), 200
+            except smtplib.SMTPRecipientsRefused as exc:
+                detail = exc.recipients.get(recipient["email"], (None, b""))
+                code = detail[0] if detail else "unknown"
+                reason = detail[1].decode("utf-8", "replace") if detail and isinstance(detail[1], bytes) else (str(detail[1]) if detail else "Recipient refused")
                 result = {
                     "email": recipient["email"],
                     "status": "failed",
-                    "message": "Gmail refused this recipient."
+                    "message": f"Recipient refused by Gmail SMTP (code {code}): {reason[:180]}"
+                }
+            except smtplib.SMTPDataError as exc:
+                reason = exc.smtp_error.decode("utf-8", "replace") if isinstance(exc.smtp_error, bytes) else str(exc.smtp_error)
+                result = {
+                    "email": recipient["email"],
+                    "status": "failed",
+                    "message": f"Gmail rejected the message (SMTP {exc.smtp_code}): {reason[:180]}"
+                }
+            except smtplib.SMTPResponseException as exc:
+                reason = exc.smtp_error.decode("utf-8", "replace") if isinstance(exc.smtp_error, bytes) else str(exc.smtp_error)
+                result = {
+                    "email": recipient["email"],
+                    "status": "failed",
+                    "message": f"SMTP rejected the request (code {exc.smtp_code}): {reason[:180]}"
                 }
             except (socket.timeout, TimeoutError, OSError, smtplib.SMTPServerDisconnected) as exc:
                 logger.warning("SMTP connection issue while sending to %s: %s", recipient["email"], exc)
@@ -670,7 +718,7 @@ def send_batch():
             if index < total - 1:
                 time.sleep(SEND_INTERVAL_SECONDS)
 
-        return jsonify({
+        final_payload = {
             "success": failed == 0 and unknown == 0 and not_attempted == 0,
             "total": total,
             "total_groups": total_groups,
@@ -686,7 +734,10 @@ def send_batch():
                 "Sending process finished. SMTP acceptance does not "
                 "confirm Inbox delivery."
             )
-        })
+        }
+        if single_endpoint and results:
+            final_payload["result"] = results[0]
+        return jsonify(final_payload)
 
     except smtplib.SMTPAuthenticationError:
         logger.warning("SMTP authentication failed.")
