@@ -1,7 +1,9 @@
 import os
 import re
+import json
 import hmac
 import ssl
+import time
 import smtplib
 import random
 import unicodedata
@@ -11,8 +13,8 @@ from email.message import EmailMessage
 from email.utils import formataddr, parseaddr, make_msgid, formatdate
 
 from flask import (
-    Flask, jsonify, redirect, render_template,
-    request, session, url_for
+    Flask, Response, jsonify, redirect, render_template,
+    request, session, stream_with_context, url_for
 )
 
 
@@ -46,14 +48,16 @@ app.config.update(
 
 
 # --------------------------------------------------
-# EMAIL SETTINGS (INBOX-SAFE DISPATCH)
+# EMAIL SETTINGS (~0.10s PACING & SINGLE SESSION)
 # --------------------------------------------------
 
 SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 460
+SMTP_PORT = 465
 SMTP_TIMEOUT = 15
 
 MAX_RECIPIENTS = 25
+MIN_DELAY_SEC = 0.08
+MAX_DELAY_SEC = 0.12
 
 
 # --------------------------------------------------
@@ -140,12 +144,16 @@ def plain_to_clean_html(plain_text):
         .replace(">", "&gt;")
     )
     paragraphs = [
-        "<p style=\"margin:0 0 12px 0;\">" + p.strip().replace("\n", "<br>") + "</p>"
+        '<p style="margin:0 0 12px 0;">' + p.strip().replace("\n", "<br>") + "</p>"
         for p in re.split(r"\n\s*\n", escaped.strip())
         if p.strip()
     ]
     joined = "".join(paragraphs) or "<p>" + escaped.replace("\n", "<br>") + "</p>"
-    return f"<div style=\"font-family:Arial,sans-serif;font-size:14px;line-height:1.55;color:#111827;\">{joined}</div>"
+    return (
+        '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;'
+        'line-height:1.55;color:#1f2937;">'
+        f"{joined}</div>"
+    )
 
 
 def build_email(
@@ -207,7 +215,7 @@ def build_email(
 
 
 # --------------------------------------------------
-# SMTP CONNECTION & SINGLE DISPATCH
+# SMTP CONNECTION
 # --------------------------------------------------
 
 def create_smtp_connection(sender_email, app_password):
@@ -220,41 +228,6 @@ def create_smtp_connection(sender_email, app_password):
     )
     smtp.login(sender_email, app_password)
     return smtp
-
-
-def deliver_one_email(
-    sender_email,
-    app_password,
-    sender_name,
-    subject,
-    body,
-    html_mode,
-    recipient
-):
-    message = build_email(
-        sender_email=sender_email,
-        sender_name=sender_name,
-        recipient=recipient,
-        subject=subject,
-        body=body,
-        html_mode=html_mode
-    )
-
-    smtp = None
-    try:
-        smtp = create_smtp_connection(sender_email, app_password)
-        smtp.send_message(message)
-        return {
-            "status": "sent",
-            "email": recipient,
-            "detail": "Accepted by Gmail"
-        }
-    finally:
-        if smtp:
-            try:
-                smtp.quit()
-            except Exception:
-                pass
 
 
 # --------------------------------------------------
@@ -302,8 +275,8 @@ def logout():
     return redirect(url_for("login"))
 
 
-@app.post("/send-single")
-def send_single():
+@app.post("/send-stream")
+def send_stream():
     if not session.get("logged_in"):
         return json_error("Your session has expired. Please sign in again.", 401)
 
@@ -324,7 +297,7 @@ def send_single():
     body = str(data.get("body") or "")
     html_mode = data.get("htmlMode", data.get("is_html", False)) is True
     consent = data.get("consentConfirmed", data.get("consent_confirmed", False)) is True
-    recipient = recipient_address(data.get("recipient", ""))
+    raw_recipients = data.get("recipients", [])
 
     if not sender_email.endswith("@gmail.com") or not valid_email(sender_email):
         return json_error("Please enter a valid Gmail sender address.")
@@ -341,65 +314,10 @@ def send_single():
     if not consent:
         return json_error("Please confirm that all recipients have consented to receive your email.")
 
-    if not recipient or not valid_email(recipient):
-        return json_error(f"Invalid recipient email: {recipient or 'empty'}")
+    if not isinstance(raw_recipients, list):
+        return json_error("Recipients must be provided as a list.")
 
-    try:
-        item = deliver_one_email(
-            sender_email=sender_email,
-            app_password=app_password,
-            sender_name=sender_name,
-            subject=subject,
-            body=body,
-            html_mode=html_mode,
-            recipient=recipient
-        )
-        return jsonify({"result": item}), 200
-
-    except smtplib.SMTPAuthenticationError:
-        return jsonify({
-            "result": {
-                "status": "failed",
-                "email": recipient,
-                "detail": "Gmail authentication failed. Check your Google App Password."
-            }
-        }), 200
-
-    except smtplib.SMTPRecipientsRefused:
-        return jsonify({
-            "result": {
-                "status": "failed",
-                "email": recipient,
-                "detail": "Gmail refused this recipient address."
-            }
-        }), 200
-
-    except Exception as exc:
-        return jsonify({
-            "result": {
-                "status": "failed",
-                "email": recipient,
-                "detail": str(exc)[:200]
-            }
-        }), 200
-
-
-# --------------------------------------------------
-# ERROR HANDLERS
-# --------------------------------------------------
-
-@app.errorhandler(413)
-def request_too_large(error):
-    return json_error("Request is too large.", 413)
-
-
-@app.errorhandler(500)
-def internal_error(error):
-    return json_error("An internal server error occurred.", 500)
-
-
-# --------------------------------------------------
-# VERCEL ENTRY POINT
-# --------------------------------------------------
-
-application = app
+    recipients = []
+    seen = set()
+    for item in raw_recipients:
+        address = recipient_address(item)
