@@ -63,7 +63,7 @@ MAX_BODY_LENGTH = 100000
 
 # Conservative minimum interval between batch messages.
 SEND_INTERVAL_SECONDS = max(
-    2.0,
+    0.10,
     min(float(os.environ.get("SEND_INTERVAL_SECONDS", "2")), 30.0)
 )
 
