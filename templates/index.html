@@ -14,33 +14,19 @@
 
 <main class="dashboard">
   <section class="card compose">
-    <h2>🖉 Compose Message</h2>
-
+    <h2>✉ Compose Message</h2>
     <div class="two-col">
-      <div>
-        <label for="senderName">Sender Name</label>
-        <input id="senderName" placeholder="Your name" maxlength="100">
-      </div>
-      <div>
-        <label for="senderEmail">Your Gmail</label>
-        <input id="senderEmail" type="email" placeholder="your@gmail.com"
-               autocomplete="username" required>
-      </div>
+      <div><label for="senderName">Sender Name</label><input id="senderName" placeholder="Your name" maxlength="100"></div>
+      <div><label for="senderEmail">Your Gmail</label><input id="senderEmail" type="email" placeholder="your@gmail.com" autocomplete="username" required></div>
       <div>
         <label for="appPassword">App Password</label>
         <div class="password-wrap">
-          <input id="appPassword" type="password"
-                 placeholder="Google App Password"
-                 autocomplete="current-password" required>
-          <button type="button" id="togglePassword"
-                  aria-label="Show or hide password">◉</button>
+          <input id="appPassword" type="password" placeholder="Google App Password" autocomplete="off" required>
+          <button type="button" id="togglePassword" aria-label="Show or hide password">◉</button>
         </div>
-        <small>Use your Google App Password, not your normal account password.</small>
+        <small>Use a Google App Password. Never enter your normal Google password.</small>
       </div>
-      <div>
-        <label for="subject">Email Subject</label>
-        <input id="subject" placeholder="Email subject" maxlength="200" required>
-      </div>
+      <div><label for="subject">Email Subject</label><input id="subject" placeholder="Email subject" maxlength="200" required></div>
     </div>
 
     <div class="body-heading">
@@ -50,58 +36,47 @@
         <button type="button" class="mode" data-mode="html">HTML</button>
       </div>
     </div>
-
-    <textarea id="messageBody" class="message-body"
-              placeholder="Write your email message..." required></textarea>
+    <textarea id="messageBody" class="message-body" placeholder="Write your email message..." required></textarea>
 
     <div class="info-strip">
-      <span class="shuffle">⤨</span>
-      <div>
-        <strong>Spintax & Personalization Enabled</strong>
-        <small>Use {Hello|Hi|Hey} and {{name}}, {{username}}, {{email}} for better inbox deliverability.</small>
-      </div>
+      <span class="shuffle">ⓘ</span>
+      <div><strong>Recipient personalization</strong><small>Supported placeholders: {{name}}, {{username}}, {{email}}. Send only relevant, expected messages.</small></div>
     </div>
 
-    <h3 class="security-heading">◈ Spam Protection</h3>
+    <h3 class="security-heading">◈ Sending safeguards</h3>
     <div class="consent-row">
       <input id="consent" type="checkbox">
-      <label for="consent">I confirm these recipients have agreed to receive this email.</label>
+      <label for="consent">I confirm every recipient has explicitly agreed to receive this email and can identify the sender.</label>
     </div>
-    <p class="help-text">Only send messages to recipients who have consented.</p>
-    <p class="help-text">The App Password remains in this form after sending. It is not saved to browser storage.</p>
+    <p class="help-text">Do not send unsolicited or misleading bulk messages. Gmail may reject or classify messages independently of this app.</p>
+    <p class="help-text">The App Password is used for the current request and is not saved in browser storage.</p>
   </section>
 
   <div class="right-column">
     <section class="card recipients-card">
       <div class="section-heading">
-        <div>
-          <h2>♟ Recipients</h2>
-          <p>Paste emails (comma separated, new lines, or Excel copy)</p>
-        </div>
+        <div><h2>♟ Recipients</h2><p>Paste email addresses separated by commas or new lines.</p></div>
         <span id="foundBadge" class="badge">0 found</span>
       </div>
-      <textarea id="recipients" class="recipient-input"
-                placeholder="person@example.com&#10;another@example.com"></textarea>
-      <small>Maximum 25 recipients per batch. Sent one by one with inbox-safe pacing (1.2s–2.2s).</small>
+      <textarea id="recipients" class="recipient-input" placeholder="person@example.com&#10;another@example.com"></textarea>
+      <small>Maximum 25 unique recipients per run. Messages are submitted individually with conservative pacing.</small>
     </section>
 
     <section class="card progress-card">
       <h2>◔ Progress Monitor</h2>
       <div class="stats-grid">
         <div class="stat"><span>TOTAL</span><strong id="total">0</strong></div>
-        <div class="stat"><span>SENT</span><strong class="green" id="sent">0</strong></div>
+        <div class="stat"><span>ACCEPTED BY SMTP</span><strong class="green" id="sent">0</strong></div>
         <div class="stat"><span>FAILED</span><strong class="red" id="failed">0</strong></div>
         <div class="stat"><span>REMAINING</span><strong class="orange" id="remaining">0</strong></div>
       </div>
-
       <div class="progress-track"><div id="progressBar"></div></div>
-      <p id="status" class="status" role="status">Ready to send</p>
-
+      <p id="status" class="status" role="status" aria-live="polite">Ready to send</p>
       <div class="action-row">
         <button id="sendBtn" class="send-btn" type="button">➤ Send All</button>
         <button id="stopBtn" class="stop-btn" type="button" disabled>■ Stop Sending</button>
       </div>
-      <div id="results" class="results"></div>
+      <div id="results" class="results" aria-live="polite"></div>
     </section>
   </div>
 </main>
@@ -109,14 +84,12 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const MIN_DELAY_MS = 1200;
-  const MAX_DELAY_MS = 2200;
+  const MIN_DELAY_MS = 5000;
   let mode = "plain";
   let busy = false;
   let stopped = false;
 
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  const randomDelay = () => Math.floor(Math.random() * (MAX_DELAY_MS - MIN_DELAY_MS + 1)) + MIN_DELAY_MS;
 
   $("togglePassword").addEventListener("click", () => {
     const field = $("appPassword");
@@ -126,62 +99,56 @@
   document.querySelectorAll(".mode").forEach(button => {
     button.addEventListener("click", () => {
       mode = button.dataset.mode;
-      document.querySelectorAll(".mode").forEach(item => {
-        item.classList.toggle("active", item === button);
-      });
+      document.querySelectorAll(".mode").forEach(item => item.classList.toggle("active", item === button));
     });
   });
 
   function getRecipients() {
-    return [...new Set(
-      $("recipients").value
-        .split(/[\n,;\t]+/)
-        .map(value => value.trim())
-        .filter(Boolean)
-    )];
+    const values = $("recipients").value.split(/[\n,;\t]+/).map(v => v.trim()).filter(Boolean);
+    const seen = new Set();
+    return values.filter(v => {
+      const key = v.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
-  function updateFound() {
-    $("foundBadge").textContent = `${getRecipients().length} found`;
-  }
-
+  function updateFound() { $("foundBadge").textContent = `${getRecipients().length} found`; }
   $("recipients").addEventListener("input", updateFound);
 
-  function showResult(index, totalCount, item) {
+  function showResult(index, total, item) {
     const row = document.createElement("div");
     row.className = `result-row ${item.status}`;
-    row.textContent = `[${index}/${totalCount}] ${item.status.toUpperCase()} — ${item.email}: ${item.detail}`;
+    row.textContent = `[${index}/${total}] ${item.status.toUpperCase()} — ${item.email}: ${item.detail}`;
     $("results").prepend(row);
   }
 
   $("stopBtn").addEventListener("click", () => {
     stopped = true;
-    $("status").textContent = "Stop requested. Finishing current email...";
+    $("status").textContent = "Stop requested. The current request will finish before stopping.";
     $("stopBtn").disabled = true;
   });
 
   $("sendBtn").addEventListener("click", async () => {
     if (busy) return;
-
     const recipients = getRecipients();
     const senderEmail = $("senderEmail").value.trim();
     const appPassword = $("appPassword").value.trim();
     const senderName = $("senderName").value.trim();
     const subject = $("subject").value.trim();
-    const body = $("messageBody").value.trim();
+    const body = $("messageBody").value;
 
-    if (!senderEmail || !appPassword || !subject || !body || !recipients.length) {
-      $("status").textContent = "Fill in Gmail, App Password, recipients, subject, and message.";
+    if (!senderEmail || !appPassword || !subject || !body.trim() || !recipients.length) {
+      $("status").textContent = "Complete Gmail, App Password, recipients, subject and message.";
       return;
     }
-
     if (recipients.length > 25) {
-      $("status").textContent = "Maximum 25 recipients per batch.";
+      $("status").textContent = "Maximum 25 unique recipients per run.";
       return;
     }
-
     if (!$("consent").checked) {
-      $("status").textContent = "Confirm recipient permission first.";
+      $("status").textContent = "Confirm recipient consent before sending.";
       return;
     }
 
@@ -191,80 +158,72 @@
     $("stopBtn").disabled = false;
     $("results").replaceChildren();
 
-    let sent = 0;
-    let failed = 0;
-    let processed = 0;
-    const startedAt = performance.now();
-
+    let accepted = 0, failed = 0, processed = 0;
+    const started = performance.now();
     $("total").textContent = recipients.length;
     $("sent").textContent = "0";
     $("failed").textContent = "0";
     $("remaining").textContent = recipients.length;
     $("progressBar").style.width = "0%";
-    $("status").textContent = `Sending 1 of ${recipients.length}...`;
 
     try {
       for (let i = 0; i < recipients.length; i++) {
         if (stopped) break;
-
         const recipient = recipients[i];
-        $("status").textContent = `Sending ${i + 1} of ${recipients.length}: ${recipient}`;
+        $("status").textContent = `Submitting ${i + 1} of ${recipients.length}: ${recipient}`;
 
-        const response = await fetch("/send-single", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            recipient,
-            senderEmail,
-            appPassword,
-            senderName,
-            subject,
-            body,
-            htmlMode: mode === "html",
-            consentConfirmed: $("consent").checked
-          })
-        });
-
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data.error || "Sending request failed.");
+        let response, data;
+        try {
+          response = await fetch("/send-single", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+              recipient, senderEmail, appPassword, senderName, subject, body,
+              htmlMode: mode === "html",
+              consentConfirmed: $("consent").checked
+            })
+          });
+          data = await response.json();
+        } catch (_err) {
+          data = {result: {status: "failed", email: recipient, detail: "Network error. Check connection and server logs."}};
         }
 
         const item = data.result || {
-          status: "failed",
-          email: recipient,
-          detail: "No result returned"
+          status: "failed", email: recipient,
+          detail: data.error || "No valid result returned."
         };
 
-        if (item.status === "sent") sent++;
+        if (item.status === "accepted") accepted++;
         else failed++;
         processed++;
-
         showResult(processed, recipients.length, item);
-        $("sent").textContent = sent;
+
+        $("sent").textContent = accepted;
         $("failed").textContent = failed;
         $("remaining").textContent = recipients.length - processed;
         $("progressBar").style.width = `${Math.round(processed / recipients.length * 100)}%`;
 
+        if (response && response.status === 401 && !data.result) {
+          stopped = true;
+          $("status").textContent = data.error || "Session expired. Sign in again.";
+          break;
+        }
+
         if (!stopped && i < recipients.length - 1) {
-          const waitMs = randomDelay();
-          $("status").textContent = `Sent ${processed}/${recipients.length}. Waiting ${(waitMs / 1000).toFixed(1)}s before next...`;
-          await sleep(waitMs);
+          $("status").textContent = `Processed ${processed}/${recipients.length}. Waiting before next recipient...`;
+          await sleep(MIN_DELAY_MS);
         }
       }
 
-      const elapsedSec = ((performance.now() - startedAt) / 1000).toFixed(1);
+      const elapsed = ((performance.now() - started) / 1000).toFixed(1);
       $("status").textContent = stopped
-        ? `Stopped in ${elapsedSec}s. Sent: ${sent}; Failed: ${failed}.`
-        : `Completed in ${elapsedSec}s. Sent: ${sent}; Failed: ${failed}.`;
-
-    } catch (error) {
-      $("status").textContent = `Error: ${error.message}`;
-
+        ? `Stopped after ${processed}/${recipients.length}. SMTP accepted: ${accepted}; failed: ${failed}. (${elapsed}s)`
+        : `Finished in ${elapsed}s. SMTP accepted: ${accepted}; failed: ${failed}.`;
     } finally {
       busy = false;
       $("sendBtn").disabled = false;
       $("stopBtn").disabled = true;
+      $("appPassword").value = "";
     }
   });
 })();
