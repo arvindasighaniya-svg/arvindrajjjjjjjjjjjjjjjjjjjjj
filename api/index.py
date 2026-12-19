@@ -51,7 +51,7 @@ try:
         3.0, min(float(os.environ.get("SEND_INTERVAL_SECONDS", "5")), 30.0)
     )
 except (TypeError, ValueError):
-    SEND_INTERVAL_SECONDS = 5.0
+    SEND_INTERVAL_SECONDS = 0.5
 
 
 def json_error(message, status=400):
