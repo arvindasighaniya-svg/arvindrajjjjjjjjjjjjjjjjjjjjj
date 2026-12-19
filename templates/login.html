@@ -8,13 +8,9 @@
 </head>
 <body class="login-page">
   <main class="login-card">
-    <div class="app-title">➤ Bulk Email Sender</div>
+    <div class="app-title"><span class="plane">➤</span> Bulk Email Sender</div>
     <p>Sign in to continue to your workspace.</p>
-
-    {% if error %}
-      <div class="error">{{ error }}</div>
-    {% endif %}
-
+    {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('login') }}">
       <label for="password">Workspace Password</label>
       <input id="password" name="password" type="password"
